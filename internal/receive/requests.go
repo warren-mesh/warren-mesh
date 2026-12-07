@@ -96,6 +96,28 @@ func (e *Engine) RequestOutcomes(signer string, incarnation uint64, limit int) (
 	return e.db.RequestsBySigner(signer, limit)
 }
 
+// wakeRequests lowers the time the next request scan is due. A zero time
+// is no time at all and never clears or replaces a wake already set.
+func (e *Engine) wakeRequests(t time.Time) {
+	if t.IsZero() {
+		return
+	}
+	if e.requestWake.IsZero() || t.Before(e.requestWake) {
+		e.requestWake = t
+	}
+}
+
+// budgetWake maps the store's budget wake to a scan time. The store reads its
+// clock once for the budget check and again for the wake, so every charge can
+// leave the window between the two: the wake is then zero, and the window
+// has already cleared, so the scan is due now.
+func (e *Engine) budgetWake(at time.Time) time.Time {
+	if at.IsZero() {
+		return e.now()
+	}
+	return at
+}
+
 func (e *Engine) runRequests() error {
 	if e.fault != nil {
 		return e.fault
@@ -117,11 +139,7 @@ func (e *Engine) runRequests() error {
 	}()
 	e.requestScans++
 	e.requestWake = time.Time{}
-	wake := func(t time.Time) {
-		if e.requestWake.IsZero() || t.Before(e.requestWake) {
-			e.requestWake = t
-		}
-	}
+	wake := e.wakeRequests
 	rows, err := e.db.PendingRequests(e.Self())
 	if err != nil {
 		return e.failed(err)
@@ -153,7 +171,7 @@ func (e *Engine) runRequests() error {
 				if err != nil {
 					return e.failed(err)
 				}
-				wake(at)
+				wake(e.budgetWake(at))
 				continue
 			}
 		}
@@ -627,14 +645,12 @@ func (e *Engine) syncRefusal(p policy, id object.Identity) error {
 	if body.State == "" && (old == nil || old.Deleted) {
 		return nil
 	}
+	body.Detail = object.CapStatusDetail(body.Detail)
 	if old != nil && !old.Deleted {
 		var was object.StatusBody
 		if err := json.Unmarshal(old.Object.Body, &was); err == nil && was == body {
 			return nil
 		}
-	}
-	if len(body.Detail) > 4096 {
-		body.Detail = body.Detail[:4096]
 	}
 	_, err = e.publish(manifest(object.KindStatus, e.Self(), name, body), body.State == "")
 	if errors.Is(err, store.ErrLimit) || errors.Is(err, store.ErrSeqExhausted) {

@@ -29,6 +29,9 @@ type ProgramConfig struct {
 	Log                        *slog.Logger
 	// Unmanaged serves a manually started Warren outside an installed seed.
 	Unmanaged bool
+	// Now is the clock of the restart backoff and the replace grace. It
+	// defaults to time.Now; tests set it to drive time by hand.
+	Now func() time.Time
 }
 
 type instance struct {
@@ -84,6 +87,8 @@ type programs struct {
 	// failed is the last backend error of each program, kept to log it
 	// once.
 	failed map[string]string
+	// putWarned is when a refused status report was last logged.
+	putWarned time.Time
 	// reported is the last status reported for each instance, by program
 	// and instance, reported again while the instance cannot be inspected.
 	reported map[string]map[string]Status
@@ -118,6 +123,9 @@ type stopping struct {
 func openPrograms(cfg ProgramConfig) (*programs, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
 	}
 	p := &programs{cfg: cfg, path: filepath.Join(cfg.Seed.StateDir, "supervisor-programs.json"), states: map[string]*programState{}}
 	if raw, err := os.ReadFile(p.path); err == nil {
@@ -204,12 +212,15 @@ func (p *programs) run(ctx context.Context) error {
 				var report StatusReport
 				report, err = p.reconcile(ctx, client, desired)
 				if err == nil {
+					report = batchReport(report)
 					err = client.Do(ctx, http.MethodPut, "status", report, nil)
 					if err == nil {
 						// Warren has the ended instances of this report.
 						if err := p.accepted(report); err != nil {
 							return err
 						}
+					} else if ctx.Err() == nil {
+						p.warnRefusedReport(err)
 					}
 				} else if ctx.Err() == nil {
 					var persistence programPersistenceError
@@ -414,6 +425,49 @@ func (p *programs) endedStatus(name string, s *programState) []Status {
 	return out
 }
 
+// putWarnEvery is the least time between two logs of a refused report.
+const putWarnEvery = time.Minute
+
+// warnRefusedReport logs a status report that failed to send, whether Warren
+// refused it or the connection failed, at most once per putWarnEvery: the loop
+// tries again every pass, and a log line each time would hide everything else.
+func (p *programs) warnRefusedReport(err error) {
+	now := p.cfg.Now()
+	if !p.putWarned.IsZero() && now.Sub(p.putWarned) < putWarnEvery {
+		return
+	}
+	p.putWarned = now
+	p.cfg.Log.Warn("report status", "err", err)
+}
+
+// batchReport is the report with all its live entries and as many ended
+// entries as fit under MaxReportEntries, in order; the others are sent in
+// later reports (accepted forgets only the ended entries a report carried).
+// A crash looping set of programs, each with a full list of ended instances,
+// then drains over a few reports instead of being refused for good.
+func batchReport(report StatusReport) StatusReport {
+	if len(report.Instances) <= MaxReportEntries {
+		return report
+	}
+	live := 0
+	for _, st := range report.Instances {
+		if st.State != StateEnded {
+			live++
+		}
+	}
+	room := max(MaxReportEntries-live, 0)
+	out := make([]Status, 0, MaxReportEntries)
+	for _, st := range report.Instances {
+		if st.State != StateEnded {
+			out = append(out, st)
+		} else if room > 0 {
+			out = append(out, st)
+			room--
+		}
+	}
+	return StatusReport{Instances: out}
+}
+
 // accepted forgets the ended instances of a report Warren has accepted.
 func (p *programs) accepted(report StatusReport) error {
 	changed := false
@@ -590,7 +644,7 @@ func (p *programs) program(ctx context.Context, c *Client, want Program, s *prog
 		}
 		return []Status{{ID: want.Name, Spec: want.Digest, State: StateStopped}}, err
 	}
-	now := time.Now()
+	now := p.cfg.Now()
 	if current := s.Processes[s.Current]; current != nil && p.stops[current.Launch.Nonce] == nil {
 		// An error here is the instance loop's below to handle.
 		proc, err := p.cfg.Backend.Inspect(ctx, current.Launch)

@@ -5,7 +5,10 @@ Program set true, and owns process identity, adoption, logs, boot entries and
 Warren's self-update deadlines. The Go SDK is
 `github.com/warren-mesh/warren-mesh/sdk/supervisor`. Implement its `Backend` and
 `Boot` interfaces to use the shared command, instance and update logic. The
-wire API also supports supervisors written in other languages.
+wire API also supports supervisors written in other languages: such a
+supervisor must report the status of running programs again every few
+seconds (see [Instance states](#instance-states-and-who-removes-what)), or
+its Rollouts fail.
 
 [Supervisor OpenAPI](openapi/supervisor.yaml)
 
@@ -86,6 +89,37 @@ that has not ended, with its state:
 | `failed` | the supervisor cannot inspect it and has not reported it before (after a supervisor restart) |
 | `ended` | its process is gone and its stop, if one was started, has completed; `lastExit` says how, when known |
 
+A supervisor must report again every few seconds for as long as programs
+run, whether or not anything changed (the SDK asks for the desired Programs
+and reports every 150 ms). Warren judges a program healthy for a Rollout or
+a Distribution from what the supervisor reports, on its own clock: a run
+counts for the time between the first report that had it `running` and the
+start of the pass of a later report that had the same run `running` again.
+A run is the `instance`, `pid`, `since` and `digest` of the entry together.
+
+The supervisor is trusted local code and Warren does not try to catch one
+that misreports what it runs. It must report each launch as a new process:
+a launch must differ from the program's earlier processes in `instance`,
+`pid` or `since` (in `instance` or `digest` when it reports neither `pid`
+nor `since`). A `pid` alone may be reused, so a supervisor that reports no
+`since` should use a new `instance`. It must not report an old process under
+a new `digest`. A Program a
+Rollout candidate changed counts only if Warren first saw its process (the
+instance, pid and since, whatever digest; the digest too when it reports neither pid nor since) at or after the second of the
+commit; this is a guard against honest mistakes, not against a lying
+supervisor. The `since` of a running entry is otherwise only shown in `warren
+status`: it may be missing or in whole seconds. A supervisor that reports only
+on a change is never seen to have run for any time, so its Rollouts time out
+and run `onFailure`; the failure names the program, how long it was seen
+running and the error the supervisor reports for it, flattened to one line and
+cut to 200 bytes. A report whose entry carries an `error` repeats what was last known
+and is no sighting. Warren starts counting again when it restarts. A
+supervisor should begin each pass with `GET /v1/supervisor/desired`, which
+tells Warren that the report that follows was inspected after that time;
+without it, only the time of the previous report of the session is known, and
+the first report of a session without it may start a run but never extends
+one.
+
 An entry without an `instance` describes a program that has none:
 `starting`, `stopped` (disabled) or `failed` (it exited and is not
 restarted yet, or a backend error). `stopping` and `ended` need an
@@ -145,6 +179,34 @@ still be stopped because its identity rests on what stays readable: for
 `warren-exec` the pid and start time the launch helper recorded before
 exec, for `warren-systemd` the launch's own unit. A process that left its
 process group is signalled alone.
+
+### Bounds on a status report
+
+Warren shows a report in Statuses the whole mesh reads, so it cuts rather
+than refuses what is too large (one odd entry must not hide the rest of the
+report, the sightings that health is judged from included):
+
+- `error` and `lastExit.reason` are cut to 512 bytes on a character
+  boundary and end in `...` (the SDK's own cut, 512 bytes and `...`, is kept
+  as it is).
+- `lastExit.signal` is cut to 32 bytes.
+- A `digest` that is not a `sha256:` digest is dropped: the entry has no spec.
+- A report of more than 4096 entries is refused (400), so the supervisor
+  keeps what it holds and reports again. Warren drops no entry of an accepted
+  report: it tracks every live instance and cleans up every ended one.
+- A supervisor sends at most 4096 entries in a report (the SDK sends the live
+  ones and as many ended ones as fit, and the rest in later reports). Warren
+  logs a refused report at warning level, at most once a minute.
+- A program's published Status lists at most 32 instances (the current one
+  first, then the other live ones, then the newest) and says how many it left
+  out as `instancesOmitted`.
+
+If a Status of Warren's own (never one a program wrote, which is published as written or refused) is still too large to sign, Warren shrinks it
+before signing, in this order: each instance keeps only its identity, state,
+restart count and `current` mark (the count of instances stays); lists are cut to 16 entries
+with a `<field>Omitted` count; at last only the state, start and subject stay,
+with a detail that says the Status was shrunk. It logs that at warning level.
+The Status always carries its state (when that is a valid one).
 
 ### Observing a launch's process
 
@@ -219,6 +281,21 @@ The rules behind it:
   left its group) through the pidfd, the launch's process group by its id
   only while its leader has not exited, which keeps the id from being
   anyone else's.
+
+The exec backend's reach has a limit. A stop ends the program's process
+group and the descendants it tracked while the program ran (children that
+left the group, in a session of their own, are found by walking the process
+tree). A program that daemonises before the stop, so that its child is
+reparented away from the tree, escapes the exec backend: nothing ties that
+process to the launch any more. The systemd backend does not have this limit,
+because the launch's cgroup holds every process that descends from it, however
+it detached.
+
+A second limit applies when the program has already exited before the stop: a
+child still in its group that cleared its environment and does not hold the
+log pipe cannot be proven to be the launch's, so it survives the stop (for
+example `env -i cmd >/dev/null 2>&1 & exit`). The systemd backend's cgroup
+covers this case.
 
 The first-party plugins adopt a launch only after checking its recorded
 identity. `warren-systemd` uses user units named per mesh, Program, instance,
@@ -296,6 +373,11 @@ install so Warren reopens the same library at boot.
   anyway and reports the failure. The switch
   completes after the candidate starts Warren and completes the
   seed-authenticated handshake.
+- `warren uninstall --mesh <mesh> [--force] [--no-backup]` removes the mesh
+  from the host. It runs the installed plugin's `uninstall --mesh <mesh>`,
+  which removes the boot entry and stops the programs and Warren (from the
+  installed seed, so it needs no knowledge of the backend in the CLI), then
+  removes the state, runtime and refs Warren owns ([install.md](install.md#uninstall)).
 - `warren db rollback [--to <snapshot-id>] [--previous]` defaults to the
   most recent retained snapshot and current binary. It refuses an open
   guard or attempt. The selected binary must replay the snapshot and

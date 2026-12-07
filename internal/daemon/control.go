@@ -21,9 +21,19 @@ import (
 
 func serveHTTP(ctx context.Context, ln net.Listener, h http.Handler) error {
 	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
-	stop := context.AfterFunc(ctx, func() { srv.Close() })
-	defer stop()
-	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(closed)
+		srv.Close()
+	})
+	err := srv.Serve(ln)
+	// Serve returns as soon as the listener is closed, before srv.Close
+	// has finished waiting for it: return only when that goroutine has,
+	// so whoever waits for serveHTTP has waited for all of it.
+	if !stop() {
+		<-closed
+	}
+	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
@@ -921,6 +931,7 @@ func (d *Daemon) deleteObjects(ctx context.Context, node string, refs []ObjectRe
 		return nil, err
 	}
 	var objs []object.Object
+	var unreadable []Change
 	for _, r := range refs {
 		var o object.Object
 		i := slices.IndexFunc(cur, func(o object.Object) bool { return o.Kind == r.Kind && o.Metadata.Name == r.Name })
@@ -937,6 +948,12 @@ func (d *Daemon) deleteObjects(ctx context.Context, node string, refs []ObjectRe
 			}
 		}
 		if o.Kind == "" {
+			if bad, err := d.isUnreadableStaged(r.Kind, r.Name); err != nil {
+				return nil, err
+			} else if bad {
+				unreadable = append(unreadable, Change{Kind: r.Kind, Name: r.Name, Outcome: "dropped"})
+				continue
+			}
 			return nil, refuse(404, "no-target", "no %s called %q", r.Kind, r.Name)
 		}
 		if object.IsReservedProgram(o.Kind, o.Metadata.Name) {
@@ -944,9 +961,16 @@ func (d *Daemon) deleteObjects(ctx context.Context, node string, refs []ObjectRe
 		}
 		objs = append(objs, o)
 	}
+	// Every ref has been checked: only now is anything changed, so a ref that
+	// cannot be deleted leaves the others alone.
+	for _, c := range unreadable {
+		if err := d.dropStaged(c.Kind, c.Name); err != nil {
+			return nil, err
+		}
+	}
 	sortObjects(objs)
 	slices.Reverse(objs)
-	var out []Change
+	out := unreadable
 	for _, o := range objs {
 		if d.node.Mesh() == "" {
 			if err = d.stage(o, true); err != nil {

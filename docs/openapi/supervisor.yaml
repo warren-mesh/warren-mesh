@@ -79,6 +79,28 @@ paths:
       x-warren-socket: supervisor.sock
       security: [{session: []}]
       summary: Report the complete status of managed program instances, including those that ended and were not yet accepted.
+      description: |
+        A supervisor reports again every few seconds while programs run (the
+        SDK every 150 ms, each pass beginning with `GET /v1/supervisor/desired`).
+        Warren judges a program healthy from what the supervisor reports, on
+        its own clock: the time between the first report that had a run
+        `running` and the start of the pass of a later report that had it
+        `running` again. A run is the `instance`, `pid`, `since` and `digest`
+        of the entry together. The supervisor is trusted: it must report each
+        launch as a new process: a launch must differ from the program's
+        earlier processes in `instance`, `pid` or `since` (in `instance` or
+        `digest` when it reports neither `pid` nor `since`; a `pid` alone may
+        be reused, so a supervisor with no `since` should use a new
+        `instance`), and must not report an old process under a new `digest`. A Program a Rollout
+        candidate changed counts only if Warren first saw its process (the
+        instance, pid and since, whatever digest; the digest too when it reports
+        neither pid nor since) at or after the second of the commit.
+        `since` is otherwise only shown, and may be missing or in whole
+        seconds. A supervisor that reports only on a change is never seen to
+        have run for any time: its Rollouts time out, naming the program. An
+        entry with `error` repeats what was last known and is no sighting. The
+        first report of a session without a preceding `GET desired` may start
+        a run but never extends one.
       requestBody:
         required: true
         content:
@@ -478,16 +500,16 @@ components:
         pid: {type: integer, minimum: 0}
         since: {type: string, format: date-time}
         restarts: {type: integer, minimum: 0}
-        digest: {type: string}
+        digest: {type: string, description: "The digest of the spec the instance runs. Anything that is not a sha256 digest is dropped, and the entry has no spec."}
         problem: {type: string, description: Warren's refusal of this instance's registration, if any.}
-        error: {type: string, description: "Why the supervisor could not supervise the program on its last pass (a backend error), set on each of the program's entries, its instances keeping their last reported status. The other programs are supervised as usual."}
+        error: {type: string, description: "Why the supervisor could not supervise the program on its last pass (a backend error), set on each of the program's entries, its instances keeping their last reported status. The other programs are supervised as usual. At most 512 bytes: a longer text is cut on a character boundary and ends in `...`, not refused."}
         lastExit:
           type: object
           properties:
             code: {type: integer}
-            signal: {type: string}
+            signal: {type: string, description: "A signal name. At most 32 bytes; a longer one is cut on a character boundary."}
             at: {type: string, format: date-time}
-            reason: {type: string, description: "Set when the supervisor ended the process for a cause of its own, or when the process exited while no supervisor watched it and its status is unknown (no code and no signal then)."}
+            reason: {type: string, description: "Set when the supervisor ended the process for a cause of its own, or when the process exited while no supervisor watched it and its status is unknown (no code and no signal then). At most 512 bytes: a longer text is cut on a character boundary and ends in `...`, not refused."}
     Intent:
       type: object
       required: [digest, binary, preGen]

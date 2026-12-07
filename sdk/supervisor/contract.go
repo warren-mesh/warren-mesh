@@ -408,6 +408,11 @@ type Status struct {
 	Error string `json:"error,omitempty"`
 }
 
+// MaxReportEntries is the most entries Warren accepts in one report; it
+// refuses a longer one. The SDK sends the live entries and as many ended ones
+// as fit, and the rest in later reports.
+const MaxReportEntries = 4096
+
 // StatusReport is the body of PUT /v1/supervisor/status: every instance
 // the supervisor launched that has not ended, the ended ones Warren has not
 // yet accepted, and an entry without an instance for a program that has
@@ -491,8 +496,8 @@ const ExitUnknownReason = "exit status unknown: the process exited while the sup
 // ImageMismatchReason is the reason a program's process at path was ended
 // for running another image than its binary.
 func ImageMismatchReason(path string) string {
-	return path + " ran an executable other than the one Warren checked by hash: it exec'd another binary, " +
-		"as a wrapper such as sh -c, env or nice does. Point path at the real executable"
+	return "the program ran an executable other than the one Warren checked by hash: it exec'd another binary, " +
+		"as a wrapper such as sh -c, env or nice does. Point path at the real executable: " + path
 }
 
 // ErrImageMismatch is wrapped by a Backend's Inspect error for a launch's own
@@ -502,8 +507,8 @@ var ErrImageMismatch = errors.New("executable hash mismatch")
 // UnverifiableReason is the reason a program's process at path was ended
 // because its executable could not be checked.
 func UnverifiableReason(path string) string {
-	return path + " made its process unreadable to Warren (it is not dumpable: it called prctl(PR_SET_DUMPABLE, 0), " +
-		"or is a setuid or file-capability binary), so Warren cannot confirm that it runs the executable it checked by hash"
+	return "the program made its process unreadable to Warren (it is not dumpable: it called prctl(PR_SET_DUMPABLE, 0), " +
+		"or is a setuid or file-capability binary), so Warren cannot confirm that it runs the executable it checked by hash: " + path
 }
 
 // ErrUnverifiable is wrapped by a Backend's Inspect error for a launch's own

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,7 +29,7 @@ func run(args []string) error {
 	defer stop()
 	cmd := supervisor.Commands{Name: "systemd", Version: version.Version, BackendName: "systemd",
 		Backend: func(seed supervisor.Seed) supervisor.Backend {
-			b := backend{runtime: seed.RuntimeDir}
+			b := backend{runtime: seed.RuntimeDir, live: newLiveUnits()}
 			b.sweepEnvFiles()
 			return b
 		}, Boot: userunit.Boot{Plugin: "systemd"}}
@@ -37,8 +38,12 @@ func run(args []string) error {
 
 // backend runs programs as transient user units. runtime is the per-mesh
 // runtime directory, where the 0600 environment files of a start live for
-// the moment systemd-run takes to read them.
-type backend struct{ runtime string }
+// the moment systemd-run takes to read them. live, when set, remembers the
+// main process of each unit Inspect found running (see liveUnits).
+type backend struct {
+	runtime string
+	live    *liveUnits
+}
 
 func unit(l supervisor.Launch) string {
 	return fmt.Sprintf("warren-%s-%s-%s-%s.service", l.Mesh, l.Program, l.Instance, l.Nonce)
@@ -217,7 +222,17 @@ func runArgs(l supervisor.Launch, exe, envFile string) []string {
 // waits for systemd's status rather than report an exit without one. When
 // an observation fails and systemd no longer reports that pid (the process
 // ended and another took its pid), systemd is asked afresh.
+//
+// A unit's main process that Inspect found running is remembered with a
+// handle on it (b.live). While that handle shows the process alive, the
+// unit's main pid cannot have changed (Restart=no, and a unit has one main
+// process), so later Inspects observe it without asking systemd: the
+// supervisor inspects every launch several times a second, and each
+// systemctl is a fork plus a request to the user manager.
 func (b backend) Inspect(ctx context.Context, l supervisor.Launch) (supervisor.Process, error) {
+	if p, ok := b.live.inspect(ctx, l); ok {
+		return p, nil
+	}
 	for asked := 0; ; asked++ {
 		u, err := show(ctx, l)
 		if err != nil {
@@ -242,6 +257,7 @@ func (b backend) Inspect(ctx context.Context, l supervisor.Launch) (supervisor.P
 		}
 		if p.Running {
 			p.Since = u.since
+			b.live.remember(l, u.pid, u.since)
 		}
 		return p, nil
 	}
@@ -267,7 +283,17 @@ func (u unitState) exit() *supervisor.Exit {
 }
 
 func show(ctx context.Context, l supervisor.Launch) (unitState, error) {
-	out, err := ctl(ctx, "show", "--property=Id,LoadState,MainPID,ActiveState,ExecMainCode,ExecMainStatus,ExecMainStartTimestamp", unit(l))
+	args := []string{"show", "--property=Id,LoadState,MainPID,ActiveState,ExecMainCode,ExecMainStatus,ExecMainStartTimestamp", unit(l)}
+	if !noMicroTimestamps.Load() {
+		args = slices.Insert(args, 1, "--timestamp=us+utc")
+	}
+	out, err := ctl(ctx, args...)
+	if err != nil && !noMicroTimestamps.Load() && strings.Contains(string(out), "--timestamp") {
+		// systemd before 247 does not know --timestamp: ask the old way
+		// from now on.
+		noMicroTimestamps.Store(true)
+		return show(ctx, l)
+	}
 	fields := map[string]string{}
 	for _, line := range strings.Split(string(out), "\n") {
 		k, v, ok := strings.Cut(line, "=")
@@ -286,8 +312,38 @@ func show(ctx context.Context, l supervisor.Launch) (unitState, error) {
 	}
 	u := unitState{code: fields["ExecMainCode"], status: fields["ExecMainStatus"]}
 	u.pid, _ = strconv.Atoi(fields["MainPID"])
-	u.since, _ = time.ParseInLocation("Mon 2006-01-02 15:04:05 MST", fields["ExecMainStartTimestamp"], time.Local)
+	u.since = parseStart(fields["ExecMainStartTimestamp"])
 	return u, nil
+}
+
+// noMicroTimestamps is set once systemctl turns out not to know
+// --timestamp=us+utc. systemctl accepts the option from systemd 247, but
+// show honours it only from 251: on 247 to 250 the value still comes back
+// in whole local seconds, which parseStart reads as well.
+var noMicroTimestamps atomic.Bool
+
+// parseStart reads systemd's ExecMainStartTimestamp: with a systemd that
+// honours --timestamp=us+utc (251 and later) "Thu 2026-12-03 10:00:00.123456
+// UTC"; otherwise (a flag systemctl refuses, or accepts and show ignores,
+// 247 to 250) whole local seconds, "Thu 2026-12-03 11:00:00 CET", whose zone
+// may be a letter abbreviation or a numeric offset such as "+0545". A value
+// without a fraction is a start cut to whole seconds: the real start lies up
+// to a second after it, so it counts as the end of that second. The start
+// is shown in the status and nothing more: how long a program has run, and
+// whether it is new, are judged from Warren's own observations. A value that
+// cannot be read is the zero time (no start), which blocks nothing.
+func parseStart(v string) time.Time {
+	t, err := time.ParseInLocation("Mon 2006-01-02 15:04:05.999999 MST", v, time.Local)
+	if err != nil {
+		t, err = time.ParseInLocation("Mon 2006-01-02 15:04:05.999999 -0700", v, time.Local)
+	}
+	if err != nil {
+		return time.Time{}
+	}
+	if !strings.Contains(v, ".") {
+		t = t.Add(time.Second)
+	}
+	return t
 }
 
 // exitWait bounds how long Inspect waits for systemd to record the exit of
@@ -357,6 +413,7 @@ func (b backend) Stop(ctx context.Context, l supervisor.Launch, grace time.Durat
 			return fmt.Errorf("kill %s: %w: %s", unit(l), err, out)
 		}
 	}
+	defer b.live.forget(l)
 	if out, err := ctl(ctx, "stop", unit(l)); err != nil && !strings.Contains(string(out), "not loaded") {
 		return fmt.Errorf("stop %s: %w: %s", unit(l), err, out)
 	}

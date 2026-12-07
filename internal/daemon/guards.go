@@ -141,11 +141,62 @@ func (d *Daemon) guardPluginsReady(g *store.Guard) bool {
 	return true
 }
 
+// commitOf is the keys a generation changed and the time it committed. A
+// Program among the keys must be a run Warren first saw after that time to
+// count for the attempt (see ranHealthy).
+func commitOf(gen *store.Generation) (map[string]bool, time.Time) {
+	changed := map[string]bool{}
+	for _, ch := range gen.Changes {
+		changed[ch.Key] = true
+	}
+	return changed, time.Unix(0, gen.At)
+}
+
+// serviceUp says whether a Program that provides the service runs.
+func serviceUp(progs []ProgramStatus, name string) bool {
+	return slices.ContainsFunc(progs, func(p ProgramStatus) bool {
+		return slices.Contains(p.Roles, "service:"+name) && (p.External || p.State == supervisor.StateRunning)
+	})
+}
+
+// explainAttempt is what an attempt that failed by healthy.timeout was
+// waiting for, in a few words. It runs under the engine's lock: it reads
+// the daemon's programs and the store, and asks the engine nothing.
+func (d *Daemon) explainAttempt(c receive.RolloutCheck) string {
+	if d.recGen.Load() < c.Generation {
+		return "this node had not applied the candidate yet"
+	}
+	var changed map[string]bool
+	var committedAt time.Time
+	if gen, err := d.node.Store().Generation(c.Generation); err == nil {
+		changed, committedAt = commitOf(gen)
+	}
+	list := d.Programs()
+	progs := map[string]ProgramStatus{}
+	for _, p := range list {
+		progs[p.Name] = p
+	}
+	var why []string
+	if w := unhealthyPrograms(progs, c.Objects, c.Running, time.Now(), changed, committedAt); w != "" {
+		why = append(why, w)
+	}
+	for _, svc := range c.Present {
+		if !serviceUp(list, svc) {
+			why = append(why, "service "+svc+" is not running")
+		}
+	}
+	if c.Core {
+		why = append(why, "the Warren upgrade was not promoted")
+	}
+	return strings.Join(why, "; ")
+}
+
 // checkRollouts evaluates the health of attempts applied here and fails
 // those past healthy.timeout.
 func (d *Daemon) checkRollouts() {
 	e := d.node.Engine()
-	if err := e.CheckRollouts(); err != nil {
+	// A failure by timeout says why, for an attempt that fails.
+	if err := e.CheckRollouts(d.explainAttempt); err != nil {
 		d.log.Warn("rollout", "err", err)
 	}
 	checks, err := e.RolloutChecks()
@@ -156,7 +207,6 @@ func (d *Daemon) checkRollouts() {
 	for _, p := range d.Programs() {
 		progs[p.Name] = p
 	}
-	now := time.Now()
 	for _, c := range checks {
 		if c.Core {
 			// healthy only after a core upgrade is promoted.
@@ -167,42 +217,17 @@ func (d *Daemon) checkRollouts() {
 		if d.recGen.Load() < c.Generation {
 			continue
 		}
-		changed := map[string]bool{}
+		var changed map[string]bool
 		var committedAt time.Time
 		if gen, err := d.node.Store().Generation(c.Generation); err == nil {
-			committedAt = time.Unix(0, gen.At)
-			for _, ch := range gen.Changes {
-				changed[ch.Key] = true
-			}
+			changed, committedAt = commitOf(gen)
 		}
-		healthy := true
-		for key := range c.Objects {
-			id, err := object.ParseKey(key)
-			if err != nil || id.Kind != object.KindProgram {
-				continue
-			}
-			p, ok := progs[id.Name]
-			if !ok {
-				healthy = false
-				break
-			}
-			if !p.Enabled {
-				continue
-			}
-			since, err := time.Parse(time.RFC3339, p.Since)
-			if p.State != supervisor.StateRunning || err != nil || now.Sub(since) < c.Running ||
-				(changed[key] && since.Before(committedAt.Truncate(time.Second))) {
-				healthy = false
-				break
-			}
-		}
+		healthy := ownedProgramsRan(progs, c.Objects, c.Running, changed, committedAt)
 		for _, svcName := range c.Present {
 			if !healthy {
 				break
 			}
-			healthy = slices.ContainsFunc(d.Programs(), func(p ProgramStatus) bool {
-				return slices.Contains(p.Roles, "service:"+svcName) && (p.External || p.State == supervisor.StateRunning)
-			})
+			healthy = serviceUp(d.Programs(), svcName)
 		}
 		if healthy {
 			if err := e.DecideRollout(c.Rollout, c.Digest, store.RolloutHealthy, ""); err != nil {

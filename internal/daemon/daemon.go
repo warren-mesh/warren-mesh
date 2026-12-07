@@ -70,6 +70,10 @@ type Daemon struct {
 	stop      context.CancelFunc // ends the daemon (after leaving)
 	heartbeat atomic.Int64
 
+	// committedRow replaces the store's committed-row read when set (a test
+	// seam for injecting store faults).
+	committedRow atomic.Pointer[func(key string) (*store.Committed, error)]
+
 	// follows counts the open remote log follows per caller.
 	followMu sync.Mutex
 	follows  map[string]int
@@ -82,6 +86,8 @@ type Daemon struct {
 	afterCheck func()
 	// flushFailed is the last failure of each staged object (changeMu).
 	flushFailed map[string]string
+	// stagedBad is the last parse failure of each unreadable staged row.
+	stagedBad sync.Map
 	// afterCommit, for tests, runs after Apply's commits.
 	afterCommit func()
 
@@ -142,6 +148,10 @@ type Daemon struct {
 	closing   bool
 	wg        sync.WaitGroup
 	closeOnce sync.Once
+	// inflight counts requests inside their handler. It drops before the
+	// request's wg.Done, so once Close has returned it is zero exactly when
+	// Close waited for every handler.
+	inflight atomic.Int64
 
 	mu       sync.Mutex
 	programs map[string]program // the reconciled programs, for status
@@ -207,7 +217,7 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 	d.registerStatusOwners()
 	d.svc = svc.New(svc.Config{Node: n, RuntimeDir: cfg.RuntimeDir, Log: cfg.Log, ResolveListen: d.resolveListen, ChildCurrent: d.childCurrent, Secrets: secretSource{d}})
 	d.spawn(func() { d.svc.Run(ctx) })
-	supConfig := supapi.Config{Mesh: cfg.Mesh, Launch: cfg.Launch, Instance: d.registerInstance, OnStatus: d.instanceStatus, Independent: d.independentSupervisor, Wrap: d.tracked}
+	supConfig := supapi.Config{Mesh: cfg.Mesh, Launch: cfg.Launch, Instance: d.registerInstance, OnStatus: d.instanceStatus, Independent: d.independentSupervisor, Wrap: d.tracked, Log: d.log}
 	if m != nil {
 		supConfig.Token = m.seed.Token
 		supConfig.Action = func(ctx context.Context, action string, ev supervisor.Event) error {
@@ -322,6 +332,8 @@ func (d *Daemon) tracked(h http.Handler) http.Handler {
 			return
 		}
 		defer d.wg.Done()
+		d.inflight.Add(1)
+		defer d.inflight.Add(-1) // before wg.Done
 		h.ServeHTTP(w, r)
 	})
 }
@@ -363,7 +375,8 @@ func (d *Daemon) loop(ctx context.Context) {
 		if d.node.Mesh() != "" {
 			// Staged objects a flush could not commit (a refusal, a full
 			// store) are retried while any remain.
-			if staged, err := d.staged(); err == nil && len(staged) > 0 {
+			// Stale rows count too: only a flush drops them.
+			if has, err := d.hasStagedRows(); err == nil && has {
 				if err := d.flushStaged(); err != nil && ctx.Err() == nil {
 					d.log.Warn("commit staged objects", "err", err)
 				}

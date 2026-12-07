@@ -254,3 +254,83 @@ func TestSweepRemovesLeftoverEnvFiles(t *testing.T) {
 		t.Fatal("leftover env file survived the sweep")
 	}
 }
+
+func TestParseStartKeepsMicrosecondsAndRoundsWholeSecondsUp(t *testing.T) {
+	exact := parseStart("Thu 2026-12-03 10:00:00.123456 UTC")
+	if want := time.Date(2026, 12, 3, 10, 0, 0, 123456000, time.UTC); !exact.Equal(want) {
+		t.Fatalf("microsecond start %v, want %v", exact, want)
+	}
+	// An older systemd cuts the start to the second: it counts as the end of
+	// that second, so the program is never taken for older than it is.
+	whole := parseStart("Thu 2026-12-03 10:00:00 UTC")
+	if want := time.Date(2026, 12, 3, 10, 0, 1, 0, time.UTC); !whole.Equal(want) {
+		t.Fatalf("whole-second start %v, want %v", whole, want)
+	}
+	for _, bad := range []string{"", "n/a", "garbage"} {
+		if !parseStart(bad).IsZero() {
+			t.Fatalf("%q parsed", bad)
+		}
+	}
+}
+
+// A systemctl that does not know --timestamp=us+utc is asked again without it,
+// and not with it again.
+func TestShowFallsBackWhenSystemctlLacksMicrosecondTimestamps(t *testing.T) {
+	old := ctl
+	t.Cleanup(func() { ctl = old; noMicroTimestamps.Store(false) })
+	var asked [][]string
+	ctl = func(ctx context.Context, args ...string) ([]byte, error) {
+		asked = append(asked, args)
+		if slices.Contains(args, "--timestamp=us+utc") {
+			return []byte("systemctl: unrecognized option '--timestamp=us+utc'\n"), errors.New("exit status 1")
+		}
+		return []byte("Id=warren-m-p-i1-n.service\nLoadState=loaded\nMainPID=7\nExecMainCode=0\nExecMainStatus=0\nExecMainStartTimestamp=Thu 2026-12-03 10:00:00 UTC\n"), nil
+	}
+	l := supervisor.Launch{Mesh: "m", Program: "p", Instance: "i1", Nonce: "n"}
+	for range 2 {
+		u, err := show(t.Context(), l)
+		if err != nil || u.pid != 7 || !u.since.Equal(time.Date(2026, 12, 3, 10, 0, 1, 0, time.UTC)) {
+			t.Fatalf("show %+v %v", u, err)
+		}
+	}
+	if len(asked) != 3 {
+		t.Fatalf("systemctl asked %d times, want 3 (with, without, without): %v", len(asked), asked)
+	}
+}
+
+// Any other systemctl error leaves microsecond timestamps on: only a
+// refusal of the option itself turns them off.
+func TestShowKeepsMicrosecondTimestampsAfterOtherErrors(t *testing.T) {
+	old := ctl
+	t.Cleanup(func() { ctl = old; noMicroTimestamps.Store(false) })
+	ctl = func(ctx context.Context, args ...string) ([]byte, error) {
+		return []byte("Failed to connect to bus: No such file or directory\n"), errors.New("exit status 1")
+	}
+	l := supervisor.Launch{Mesh: "m", Program: "p", Instance: "i1", Nonce: "n"}
+	if _, err := show(t.Context(), l); err == nil {
+		t.Fatal("show hid the error")
+	}
+	if noMicroTimestamps.Load() {
+		t.Fatal("an unrelated error turned microsecond timestamps off")
+	}
+}
+
+// systemd before 251 prints the local zone: a letter abbreviation or, for
+// zones that have none, a numeric offset with minutes. Both parse (a letter
+// abbreviation other than UTC is read in the host's own zone, which is where
+// systemd printed it).
+func TestParseStartLocalZones(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want time.Time
+	}{
+		{"Thu 2026-12-03 10:00:00 UTC", time.Date(2026, 12, 3, 10, 0, 1, 0, time.UTC)},
+		{"Thu 2026-12-03 15:45:00 +0545", time.Date(2026, 12, 3, 10, 0, 1, 0, time.UTC)}, // Asia/Kathmandu
+		{"Thu 2026-12-03 13:30:00 +0330", time.Date(2026, 12, 3, 10, 0, 1, 0, time.UTC)}, // Asia/Tehran
+		{"Thu 2026-12-03 15:45:00.250000 +0545", time.Date(2026, 12, 3, 10, 0, 0, 250_000_000, time.UTC)},
+	} {
+		if got := parseStart(c.in); !got.Equal(c.want) {
+			t.Errorf("%q: %v, want %v", c.in, got.UTC(), c.want)
+		}
+	}
+}

@@ -342,16 +342,22 @@ func (e *Engine) RolloutChecks() ([]RolloutCheck, error) {
 		if err != nil || a.State != store.AppliedCurrent || g.v == nil || g.uid != r.Rollout {
 			continue
 		}
-		c := RolloutCheck{Rollout: r.Rollout, Name: r.Name, Digest: r.Digest, Running: g.running(), Objects: a.Objects, Generation: a.Gen, At: r.At}
-		if g.spec.Healthy != nil {
-			c.Present = g.spec.Healthy.Present
-		}
-		if intent, err := e.CoreIntent(); err == nil && intent.Subject == r.Digest {
-			c.Core = true
-		}
-		out = append(out, c)
+		out = append(out, e.checkOf(r, g, a))
 	}
 	return out, nil
+}
+
+// checkOf is what the host evaluates for the attempt r applied here (e.mu
+// held).
+func (e *Engine) checkOf(r *store.RolloutRecord, g *rolloutGate, a *store.Applied) RolloutCheck {
+	c := RolloutCheck{Rollout: r.Rollout, Name: r.Name, Digest: r.Digest, Running: g.running(), Objects: a.Objects, Generation: a.Gen, At: r.At}
+	if g.spec.Healthy != nil {
+		c.Present = g.spec.Healthy.Present
+	}
+	if intent, err := e.CoreIntent(); err == nil && intent.Subject == r.Digest {
+		c.Core = true
+	}
+	return c
 }
 
 // DecideRollout records the host's health verdict for an attempt: healthy
@@ -398,7 +404,10 @@ func (e *Engine) DecideRollout(uid, digest, decision, detail string) error {
 }
 
 // CheckRollouts fails attempts that missed healthy.timeout on this node.
-func (e *Engine) CheckRollouts() error {
+// explain, when set, gives the host's account of why an attempt (by Rollout
+// check) was not healthy in time; it is called only for an attempt that
+// fails, and its answer is added to the failure's detail.
+func (e *Engine) CheckRollouts(explain func(RolloutCheck) string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.fault != nil || len(e.rollouts) == 0 {
@@ -425,7 +434,15 @@ func (e *Engine) CheckRollouts() error {
 			timeout = g.timeout()
 		}
 		if now-c.start >= timeout {
-			if err := e.commitRolloutDecision(key, store.RolloutFailed, "healthy.timeout passed"); err != nil {
+			detail := "healthy.timeout passed"
+			if explain != nil {
+				if a, err := e.db.AppliedDigest(digest); err == nil && g.v != nil && g.uid == uid {
+					if why := explain(e.checkOf(r, g, a)); why != "" {
+						detail += ": " + why
+					}
+				}
+			}
+			if err := e.commitRolloutDecision(key, store.RolloutFailed, detail); err != nil {
 				return err
 			}
 		}
@@ -501,9 +518,7 @@ func (e *Engine) publishRollouts() error {
 		name := rolloutStatusName(r.Name, r.Rollout)
 		body := object.StatusBody{State: r.Decision, Detail: r.Detail, Subject: r.Digest,
 			Since: time.Unix(0, r.At).UTC().Format(time.RFC3339Nano)}
-		if r.Handled != "" {
-			body.Detail = strings.TrimPrefix(body.Detail+"; onFailure: "+r.Handled, "; ")
-		}
+		body.Detail = rolloutDetail(r.Detail, r.Handled)
 		old, err := e.writtenVersion(object.Identity{Kind: object.KindStatus, Scope: e.Self(), Name: name}, e.Self())
 		if err != nil {
 			return e.failed(err)
@@ -514,15 +529,26 @@ func (e *Engine) publishRollouts() error {
 				continue
 			}
 		}
-		if len(body.Detail) > 4096 {
-			body.Detail = body.Detail[:4096]
-		}
+		// What can still fail here is the store or the signer, which fails
+		// the next Rollout's Status as well: stopping is right.
 		if _, err := e.publish(manifest(object.KindStatus, e.Self(), name, body), false); err != nil &&
 			!errors.Is(err, store.ErrLimit) && !errors.Is(err, store.ErrSeqExhausted) {
 			return err
 		}
 	}
 	return nil
+}
+
+// rolloutDetail is the detail of a Rollout Status: the reason, cut to leave
+// room for the action taken, then the action. A long reason never takes the
+// action with it.
+func rolloutDetail(reason, handled string) string {
+	if handled == "" {
+		return object.CapStatusDetail(reason)
+	}
+	suffix := "onFailure: " + handled
+	reason = object.CutUTF8(reason, object.MaxStatusDetail-len(suffix)-2)
+	return object.CapStatusDetail(strings.TrimPrefix(reason+"; "+suffix, "; "))
 }
 
 // PublishRollouts is publishRollouts for the host.

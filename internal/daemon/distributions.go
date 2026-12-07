@@ -602,9 +602,7 @@ func (d *Daemon) publishDistStatus(r receive.DistResult) {
 	if len(r.Conflicts) > 0 {
 		body.Detail = "conflict: " + strings.Join(r.Conflicts, ", ")
 	}
-	if len(body.Detail) > 4096 {
-		body.Detail = body.Detail[:4096]
-	}
+	body.Detail = object.CapStatusDetail(body.Detail)
 	name := distStatusName(r.Target)
 	self := d.node.Self()
 	id := object.Identity{Kind: object.KindStatus, Scope: self, Name: name}
@@ -643,26 +641,7 @@ func (d *Daemon) markHealthy() {
 		if a.State != store.AppliedCurrent || a.HealthyAt != 0 || underRollout[a.Digest] {
 			continue
 		}
-		healthy := true
-		for key := range a.Objects {
-			id, err := object.ParseKey(key)
-			if err != nil || id.Kind != object.KindProgram {
-				continue
-			}
-			p, ok := progs[id.Name]
-			if !ok {
-				healthy = false
-				break
-			}
-			if !p.Enabled {
-				continue
-			}
-			since, err := time.Parse(time.RFC3339, p.Since)
-			if p.State != "running" || err != nil || now.Sub(since) < healthyAfter {
-				healthy = false
-				break
-			}
-		}
+		healthy := ownedProgramsRan(progs, a.Objects, healthyAfter, nil, time.Time{})
 		if healthy {
 			if err := d.node.Engine().MarkDistributionHealthy(a.Digest, now.UnixNano()); err != nil {
 				d.log.Debug("mark distribution healthy", "err", err)

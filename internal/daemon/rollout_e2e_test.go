@@ -4,8 +4,10 @@ package daemon
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
@@ -30,17 +32,24 @@ func rolloutDist(name, path string, args []string, nodes []any) Manifest {
 // loaded runner it must be far beyond the 1s the candidate has to run.
 var healthyTimeout = testwait.Timeout().String()
 
-// failingTimeout is the healthy.timeout of rollouts whose candidate crashes
-// and must fail by missing it; short, since that deadline is what they test.
-const failingTimeout = "4s"
+// failingTimeout and failingRunning are the healthy.timeout and
+// healthy.running of rollouts whose candidate crashes and must fail by
+// missing the timeout. The running window is far beyond any plausible launch
+// delay or report lag, so a candidate that dies at once cannot be seen running
+// for it by construction, however slow the machine; the timeout leaves it
+// room to elapse.
+const (
+	failingTimeout = "10s"
+	failingRunning = "5s"
+)
 
 func rollout(name, digest string, waves [][]string, onFailure string, skip ...string) Manifest {
-	return rolloutWithin(name, digest, waves, onFailure, healthyTimeout, skip...)
+	return rolloutWithin(name, digest, waves, onFailure, "1s", healthyTimeout, skip...)
 }
 
-func rolloutWithin(name, digest string, waves [][]string, onFailure, timeout string, skip ...string) Manifest {
+func rolloutWithin(name, digest string, waves [][]string, onFailure, running, timeout string, skip ...string) Manifest {
 	spec := map[string]any{"distribution": digest, "waves": waves, "onFailure": onFailure,
-		"healthy": map[string]any{"running": "1s", "timeout": timeout}}
+		"healthy": map[string]any{"running": running, "timeout": timeout}}
 	if len(skip) > 0 {
 		spec["skip"] = skip
 	}
@@ -99,7 +108,7 @@ func TestRolloutWavesFailureAndSkip(t *testing.T) {
 	// later wave never applies.
 	apply(t, a.d, rolloutDist("web", crasherExe, nil, both))
 	d2 := a.distDigest(t, "web")
-	apply(t, a.d, rolloutWithin("web", d2, waves, "rollback", failingTimeout))
+	apply(t, a.d, rolloutWithin("web", d2, waves, "rollback", failingRunning, failingTimeout))
 	testwait.For(t, "server applied v2", func() bool {
 		v := b.committedProgram("web")
 		return v != nil && strings.Contains(string(v.Object.Spec), "crasher")
@@ -119,6 +128,10 @@ func TestRolloutWavesFailureAndSkip(t *testing.T) {
 		return s == store.RolloutFailed || s == store.RolloutRolledBack
 	})
 	b.wantArgs(t, "web", "v1")
+	// The failure says which Program was not healthy and why.
+	if body := statusAt(a, b, "rollout.web."+ruid); body == nil || !strings.Contains(fmt.Sprint(body["detail"]), "healthy.timeout passed: web: ") {
+		t.Fatalf("the failure does not say why: %v", body)
+	}
 	b.wantDist(t, "web", uid, d2, store.RolloutFailed)
 	testwait.For(t, "pi's wave shut", func() bool {
 		st, sub, detail := c.distState("web", uid)
@@ -129,7 +142,7 @@ func TestRolloutWavesFailureAndSkip(t *testing.T) {
 	// onFailure halt: the failed candidate stays, the next wave stays shut.
 	apply(t, a.d, rolloutDist("web", crasherExe, []string{"halt"}, both))
 	d3 := a.distDigest(t, "web")
-	apply(t, a.d, rolloutWithin("web", d3, waves, "halt", failingTimeout))
+	apply(t, a.d, rolloutWithin("web", d3, waves, "halt", failingRunning, failingTimeout))
 	testwait.For(t, "server failed v3", func() bool { return rolloutState(a, b, "web", ruid, d3) == store.RolloutFailed })
 	b.wantArgs(t, "web", "halt")
 	c.wantDist(t, "web", uid, d3, receive.DistWaitingRollout)
@@ -243,4 +256,34 @@ func TestRolloutStrangerStatusIsIgnored(t *testing.T) {
 	b.wantArgs(t, "web", "v1")
 	c.wantArgs(t, "web", "v1")
 	testwait.For(t, "pi healthy", func() bool { return rolloutState(a, c, "web", ruid, d1) == store.RolloutHealthy })
+}
+
+// A Distribution Status whose detail is over the bound (a long conflict list
+// with a multi-byte character at the boundary) is published cut and valid,
+// and once: the same result again signs nothing new.
+func TestLongDistributionStatusDetailIsPublishedOnce(t *testing.T) {
+	a := meshOf(t, "laptop")[0]
+	res := receive.DistResult{State: "conflict", Conflicts: []string{"x", strings.Repeat("\u00e9", 3000)}}
+	res.Target = receive.DistTarget{Name: "web", UID: strings.Repeat("a", 32), Digest: "sha256:" + strings.Repeat("0", 64)}
+	a.d.publishDistStatus(res)
+	id := object.Identity{Kind: object.KindStatus, Scope: a.d.Node().Self(), Name: distStatusName(res.Target)}
+	row, v, err := a.d.Node().Store().VersionBlob(id.Key(), id.Scope)
+	if err != nil {
+		t.Fatalf("the Status was not published: %v", err)
+	}
+	var body object.StatusBody
+	if err := json.Unmarshal(v.Object.Body, &body); err != nil || len(body.Detail) > object.MaxStatusDetail || !utf8.ValidString(body.Detail) {
+		t.Fatalf("%v: %d bytes", err, len(body.Detail))
+	}
+	// The detail is cut, not dropped: it starts with what the result said.
+	if body.State != "conflict" || !strings.HasPrefix(body.Detail, "conflict: x, ") || len(body.Detail) < object.MaxStatusDetail-4 {
+		t.Fatalf("state %q, detail of %d bytes", body.State, len(body.Detail))
+	}
+	for range 3 {
+		a.d.publishDistStatus(res)
+	}
+	again, _, err := a.d.Node().Store().VersionBlob(id.Key(), id.Scope)
+	if err != nil || again.Digest != row.Digest {
+		t.Fatalf("the same over-long detail was published again: %v", err)
+	}
 }
