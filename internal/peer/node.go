@@ -5,24 +5,27 @@ package peer
 import (
 	"context"
 	"errors"
-	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/h2c"
 	"github.com/warren-mesh/warren-mesh/internal/linkapi"
 	"github.com/warren-mesh/warren-mesh/internal/nodekey"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
 	"github.com/warren-mesh/warren-mesh/internal/store"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/h2c"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/joined"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/own"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
 )
 
 // Link is the dialing part of the link contract.
 type Link interface {
-	Dial(context.Context, string) (net.Conn, error)
+	// Dial returns a channel that the caller owns.
+	Dial(context.Context, string) (*own.Conn, error)
 }
 
 var _ Link = (*linkapi.Server)(nil)
@@ -93,6 +96,7 @@ type Node struct {
 	lifeMu  sync.Mutex
 	closing bool
 	wg      sync.WaitGroup
+	spawned atomic.Int64 // goroutines spawn started, for tests that show nothing was started
 }
 
 // spawn runs f in a goroutine the node waits for in Wait. It reports false,
@@ -101,10 +105,8 @@ func (n *Node) spawn(f func()) bool {
 	if !n.enter() {
 		return false
 	}
-	go func() {
-		defer n.wg.Done()
-		f()
-	}()
+	n.spawned.Add(1)
+	joined.Go(&n.wg, f)
 	return true
 }
 
@@ -122,14 +124,7 @@ func (n *Node) enter() bool {
 
 // counted makes each request of h count as work Wait joins.
 func (n *Node) counted(h http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !n.enter() {
-			upgrade.WriteError(w, http.StatusServiceUnavailable, "not-available", "shutting down")
-			return
-		}
-		defer n.wg.Done()
-		h.ServeHTTP(w, r)
-	})
+	return joined.Handler(&n.wg, n.enter, h, upgrade.ErrorHandler(http.StatusServiceUnavailable, "not-available", "shutting down"))
 }
 
 // Wait refuses new session work and returns once every goroutine the node
@@ -267,8 +262,9 @@ type Session struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	incarnation uint64
-	parent      net.Conn
+	parent      *own.Conn
 	nonce       string
+	via         string // the link the session runs over (WithVia), "" if not named
 	// opened is the engine's elapsed clock when the session was
 	// authenticated: a guard confirm counts only over a session opened
 	// after the guard became ready.
@@ -277,7 +273,7 @@ type Session struct {
 	guardClosed atomic.Bool
 
 	// node.mu protects the pairing and close state.
-	reverse     net.Conn
+	reverse     *own.Conn
 	client      *http.Client
 	clientReady chan struct{}
 	closed      bool
@@ -319,6 +315,29 @@ func (s *Session) Client() *http.Client {
 		return nil
 	}
 	return s.client
+}
+
+type viaKey struct{}
+
+// WithVia names link as the one the sessions opened or answered under ctx run
+// over, for SessionLinks.
+func WithVia(ctx context.Context, link string) context.Context {
+	return context.WithValue(ctx, viaKey{}, link)
+}
+
+// SessionLinks is the links that the sessions up with key (as PeersUp counts
+// them) run over, in either dialing direction, sorted.
+func (n *Node) SessionLinks(key string) []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []string
+	for _, inbound := range []bool{false, true} {
+		if s := n.sessions[sessionKey{key, inbound}]; s != nil && s.client != nil && s.via != "" && !slices.Contains(out, s.via) {
+			out = append(out, s.via)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 // PeerClient returns an available client in either dialing direction.
@@ -371,11 +390,14 @@ func (n *Node) pairedClient(ctx context.Context, key string) (*http.Client, erro
 // session whose client pipe is gone can carry no request again, so it
 // closes then, even while its pull waits for another session's sync and its
 // other pipe stays up: else PeerClient would keep handing out the dead
-// client and the dialler would see no reason to dial again. The transport
-// closes a pipe only when it broke, its ping went unanswered or the far end
-// closed it, so a healthy session is never closed here; and the redial of a
-// session that died young keeps its route's backoff.
-func (s *Session) setClient(c net.Conn) *http.Client {
+// client and the dialler would see no reason to dial again. The pipe closes
+// when the transport found it broken, its ping went unanswered or the far end
+// closed it, so a healthy session is never closed here; and when Session.Close
+// itself closes the pipe, which only repeats a close that is under way
+// (Close is idempotent). The redial of a session that died young keeps its
+// route's backoff. c is not moved afterwards: the transport closes it through
+// this handle.
+func (s *Session) setClient(c *own.Conn) *http.Client {
 	client, gone := h2c.ConnClientGone(c)
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	s.client = client
@@ -383,19 +405,20 @@ func (s *Session) setClient(c net.Conn) *http.Client {
 	// the session ends with its context then, and refusing here must not
 	// call Close, which locks the node mutex this caller holds.
 	if s.node.enter() {
-		go func() {
-			defer s.node.wg.Done()
+		joined.Go(&s.node.wg, func() {
 			select {
 			case <-gone:
 				s.Close()
 			case <-s.ctx.Done():
 			}
-		}()
+		})
 	}
 	return client
 }
 
-func (n *Node) session(ctx context.Context, key string, inbound bool, c net.Conn, nonce string) (*Session, error) {
+// session registers the session for key, which keeps c as its parent pipe
+// once the checks pass. A refused session leaves c to its owner.
+func (n *Node) session(ctx context.Context, key string, inbound bool, c *own.Conn, nonce string) (*Session, error) {
 	inc, _, allowed, _ := n.engine.Channel(key)
 	if !allowed {
 		return nil, receive.ErrNotMember
@@ -414,18 +437,16 @@ func (n *Node) session(ctx context.Context, key string, inbound bool, c net.Conn
 	}
 	n.wg.Add(1) // the second goroutine; the first count keeps Wait from returning
 	ctx, cancel := context.WithCancel(ctx)
-	s := &Session{node: n, id: id, ctx: ctx, cancel: cancel, parent: c, nonce: nonce, incarnation: inc, clientReady: make(chan struct{}),
+	via, _ := ctx.Value(viaKey{}).(string)
+	s := &Session{node: n, id: id, ctx: ctx, cancel: cancel, parent: c.Keep(), nonce: nonce, via: via, incarnation: inc, clientReady: make(chan struct{}),
 		opened: n.engine.Elapsed()}
 	n.sessions[id] = s
 	n.noteSession(key, 1)
-	context.AfterFunc(ctx, func() { // its pipes end with its context
-		defer n.wg.Done()
+	joined.Go(&n.wg, func() {
+		<-ctx.Done()
 		s.Close()
 	})
-	go func() {
-		defer n.wg.Done()
-		s.watch()
-	}()
+	joined.Go(&n.wg, s.watch)
 	return s, nil
 }
 
@@ -452,7 +473,7 @@ func (s *Session) watch() {
 	}
 }
 
-func (s *Session) serve(c net.Conn) {
+func (s *Session) serve(c *own.Conn) {
 	defer s.Close()
 	_ = h2c.ServeConn(s.ctx, c, s.node.counted(http.HandlerFunc(s.servePeer)))
 }

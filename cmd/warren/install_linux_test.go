@@ -21,11 +21,12 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/preset"
-	"github.com/warren-mesh/warren-mesh/internal/testproc"
-	"github.com/warren-mesh/warren-mesh/sdk/supervisor"
-	"github.com/warren-mesh/warren-mesh/sdk/version"
+	"github.com/warren-mesh/warren-mesh/internal/testbin"
+	"github.com/warren-mesh/warren-mesh/sdk/go/supervisor"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testproc"
+	"github.com/warren-mesh/warren-mesh/sdk/go/version"
 
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
 )
 
 // burrowRig is two test hosts, a and b, with an exec supervisor each and a
@@ -64,11 +65,7 @@ func newBurrowRig(t *testing.T) *burrowRig {
 	if err := os.Mkdir(bins, 0700); err != nil {
 		t.Fatal(err)
 	}
-	build := exec.CommandContext(ctx, "go", "build", "-o", bins+string(filepath.Separator),
-		"../warren", "../warren-exec", "../warren-link-ssh", "../warren-link-tcp", "../warren-tailscale", "../warren-update")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build binaries: %v\n%s", err, out)
-	}
+	testbin.Build(t, ctx, bins, "warren", "warren-exec", "warren-link-ssh", "warren-link-tcp", "warren-link-wireguard-netstack", "warren-tailscale", "warren-update")
 	putTestFile(t, filepath.Join(bins, "systemctl"), "#!/bin/sh\nexit 0\n", 0700)
 	putTestFile(t, filepath.Join(bins, "ssh"), fakeSSH, 0700)
 	putTestFile(t, filepath.Join(bins, "scp"), fakeSCP, 0700)
@@ -131,7 +128,7 @@ func newBurrowRig(t *testing.T) *burrowRig {
 	second := buildPreset("target.yaml", freePort(t))
 	path := bins + string(os.PathListSeparator) + os.Getenv("PATH")
 	env := func(dir string) []string {
-		return append(os.Environ(), "PATH="+path, "HOME="+dir, "XDG_CONFIG_HOME="+filepath.Join(dir, "c"),
+		return scratchEnv(dir, "PATH="+path, "TMPDIR="+dir, "XDG_CONFIG_HOME="+filepath.Join(dir, "c"),
 			"WARREN_STATE_DIR="+filepath.Join(dir, "s"), "WARREN_RUNTIME_DIR="+runtimeBase(dir),
 			"WARREN_LIB_DIR="+filepath.Join(dir, "l"), "WARREN_MESH=inst", "WARREN_PRESET_DIR="+filepath.Dir(first),
 			"TARGET_HOME="+b, "TARGET_RUNTIME="+runtimeBase(b), "SSH_TRACE="+filepath.Join(root, "ssh-argv"))
@@ -168,7 +165,7 @@ func TestInstallAndBurrowAfterLostReply(t *testing.T) {
 		t.Helper()
 		return r.ok(t, dir, args...)
 	}
-	if out, err := run(a, "install", "--preset", "linux-exec", "--artifacts", bins, "--node", "alpha"); err == nil ||
+	if out, err := run(a, "node", "install", "--preset", "linux-exec", "--artifacts", bins, "--node", "alpha"); err == nil ||
 		!strings.Contains(out, "signature by no trusted key") {
 		t.Fatalf("unsigned trust path accepted: %v %s", err, out)
 	}
@@ -184,30 +181,33 @@ func TestInstallAndBurrowAfterLostReply(t *testing.T) {
 	putTestFile(t, emptyFile, "{}", 0600)
 	configFile := filepath.Join(root, "tcp-config.yaml")
 	putTestFile(t, configFile, "pernode: sponsor-only-value\n", 0600)
-	ok(a, "install", "--preset", "linux-exec", "--artifacts", bins, "--trust-key", key.String(), "--node", "alpha",
+	ok(a, "node", "install", "--preset", "linux-exec", "--artifacts", bins, "--trust-key", key.String(), "--node", "alpha",
 		"--link-shared", "tcp="+sharedFile, "--link-config", "tcp="+configFile)
 	var alpha daemon.Status
-	if err := json.Unmarshal([]byte(ok(a, "status")), &alpha); err != nil {
+	if err := json.Unmarshal([]byte(ok(a, "status", "-o", "json")), &alpha); err != nil {
 		t.Fatal(err)
 	}
 	if alpha.Node != "alpha" || alpha.Mesh == "" || alpha.Supervisor != "exec" {
 		t.Fatalf("unexpected genesis: %+v", alpha)
 	}
-	if raw := ok(a, "get", "NodePolicy"); !strings.Contains(raw, `"accept": []`) {
+	if raw := ok(a, "get", "NodePolicy", "-o", "json"); !strings.Contains(raw, `"accept": []`) {
 		t.Fatalf("genesis policy: %s", raw)
 	}
 
 	testwait.For(t, "alpha's tcp and ssh links up", func() bool {
-		raw, err := run(a, "status")
+		raw, err := run(a, "status", "-o", "json")
 		var s daemon.Status
 		return err == nil && json.Unmarshal([]byte(raw), &s) == nil && s.Links["tcp"].Up && s.Links["ssh"].Up
 	})
-	args := []string{"burrow", "test@target.invalid", "--via", filepath.Join(bins, "warren-link-ssh"),
+	args := []string{"node", "burrow", "test@target.invalid", "--via", filepath.Join(bins, "warren-link-ssh"),
 		"--preset", second, "--artifacts", bins, "--trust-key", key.String(), "--node", "beta"}
-	for _, flag := range []string{"--link-config", "--link-shared"} {
-		if out, err := run(a, append(args, flag, "tcp="+sharedFile)...); err == nil || !strings.Contains(out, "burrow takes no --link-config or --link-shared") {
-			t.Fatalf("burrow with %s: %v %s", flag, err, out)
-		}
+	if out, err := run(a, append(args, "--link-shared", "tcp="+sharedFile)...); err == nil || !strings.Contains(out, "burrow takes no --link-shared") {
+		t.Fatalf("burrow with --link-shared: %v %s", err, out)
+	}
+	// A --link-config for a Link the target's preset lacks is refused before
+	// anything is sent.
+	if out, err := run(a, append(args, "--link-config", "nosuch="+sharedFile)...); err == nil || !strings.Contains(out, `names Link "nosuch", which the target's preset does not have`) {
+		t.Fatalf("burrow with an unknown --link-config: %v %s", err, out)
 	}
 	out, err := run(a, args...)
 	if err == nil || !strings.Contains(out, "bootstrap run reply was lost") || strings.Contains(out, "wrn1.") {
@@ -222,7 +222,7 @@ func TestInstallAndBurrowAfterLostReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	var beta daemon.Status
-	if err := json.Unmarshal([]byte(ok(b, "status")), &beta); err != nil {
+	if err := json.Unmarshal([]byte(ok(b, "status", "-o", "json")), &beta); err != nil {
 		t.Fatal(err)
 	}
 	if beta.Node != "beta" || beta.Mesh != alpha.Mesh || beta.Staged != 0 {
@@ -230,11 +230,11 @@ func TestInstallAndBurrowAfterLostReply(t *testing.T) {
 	}
 	// The burrowed target ran warren from a staging directory that is gone
 	// now; the install left it a warren command.
-	if out, err := exec.Command(filepath.Join(b, ".local", "bin", "warren"), "version").CombinedOutput(); err != nil {
+	if out, err := versionCmd(b).CombinedOutput(); err != nil {
 		t.Fatalf("the target's warren command: %v %s", err, out)
 	}
 	testwait.For(t, "alpha to list beta's key in beta's status", func() bool {
-		raw, err := run(a, "status", "--node", "beta")
+		raw, err := run(a, "status", "--node", "beta", "-o", "json")
 		return err == nil && strings.Contains(raw, beta.Key)
 	})
 	attemptDir := filepath.Join(a, "s", "inst", "burrow")
@@ -251,9 +251,9 @@ func TestInstallAndBurrowAfterLostReply(t *testing.T) {
 	if err != nil || ticket.Code == "" || ticket.Key != beta.Key {
 		t.Fatal("wrong invite redemption")
 	}
-	retry := exec.CommandContext(ctx, warrenExe, "install", "--preset", second, "--artifacts", bins, "--trust-key", key.String(),
+	retry := exec.CommandContext(ctx, warrenExe, "node", "install", "--preset", second, "--artifacts", bins, "--trust-key", key.String(),
 		"--node", "beta", "--grant", alpha.Key, "--join-file", "-", "--link-shared", "tcp="+sharedFile,
-		"--link-shared", "ssh="+emptyFile, "--link-shared", "ts="+emptyFile)
+		"--link-shared", "ssh="+emptyFile, "--link-shared", "ts="+emptyFile, "--link-shared", "wireguard-netstack="+emptyFile)
 	retry.Env, retry.Stdin = env(b), strings.NewReader(ticket.Code)
 	if out, err := retry.CombinedOutput(); err != nil || !strings.Contains(string(out), beta.Key) || strings.Contains(string(out), "wrn1.") {
 		t.Fatalf("rerun the target installer: %v %s", err, out)
@@ -262,7 +262,6 @@ func TestInstallAndBurrowAfterLostReply(t *testing.T) {
 	// up. --restart issues a fresh invite that the installed target never
 	// redeems: the target proves its key for this run instead, and that key
 	// is recorded.
-	args[0] = "add-node"
 	restart := append(append([]string(nil), args...), "--restart")
 	proved := func(raw string) bool {
 		return strings.Contains(raw, "target: warren-burrow-proof "+beta.Key+" ") && strings.Contains(raw, "burrowed beta ("+beta.Key+")")
@@ -290,20 +289,20 @@ func TestInstallAndBurrowAfterLostReply(t *testing.T) {
 	}
 
 	for _, dir := range []string{a, b} {
-		if raw := ok(dir, "get", "Link", "tcp"); !strings.Contains(raw, "from-the-sponsor") {
+		if raw := ok(dir, "get", "Link", "tcp", "-o", "json"); !strings.Contains(raw, "from-the-sponsor") {
 			t.Fatalf("the Link's shared section is not the sponsor's on %s: %s", filepath.Base(dir), raw)
 		}
 	}
-	if raw := ok(a, "get", "Link", "tcp"); !strings.Contains(raw, "sponsor-only-value") {
+	if raw := ok(a, "get", "Link", "tcp", "-o", "json"); !strings.Contains(raw, "sponsor-only-value") {
 		t.Fatalf("the sponsor lost its own config: %s", raw)
 	}
-	if raw := ok(b, "get", "Link", "tcp"); strings.Contains(raw, "sponsor-only-value") || strings.Contains(raw, "pernode") {
+	if raw := ok(b, "get", "Link", "tcp", "-o", "json"); strings.Contains(raw, "sponsor-only-value") || strings.Contains(raw, "pernode") {
 		t.Fatalf("the sponsor's per-node config was copied to the target: %s", raw)
 	}
-	if raw := ok(b, "status"); strings.Contains(raw, `"note"`) {
+	if raw := ok(b, "status", "-o", "json"); strings.Contains(raw, `"note"`) {
 		t.Fatalf("the target carries the sponsor's shared section but is warned: %s", raw)
 	}
-	policy := ok(b, "get", "NodePolicy")
+	policy := ok(b, "get", "NodePolicy", "-o", "json")
 	if !strings.Contains(policy, `"name": "admin"`) || !strings.Contains(policy, alpha.Key) || !strings.Contains(policy, `"*"`) {
 		t.Fatalf("missing admin policy: %s", policy)
 	}
@@ -323,7 +322,7 @@ func TestInstallAndBurrowAfterLostReply(t *testing.T) {
 		t.Fatalf("remote status without a grant: %s", raw)
 	}
 	var members struct{ Members []struct{ Key string } }
-	if raw := ok(a, "members"); json.Unmarshal([]byte(raw), &members) != nil || len(members.Members) != 2 {
+	if raw := ok(a, "members", "-o", "json"); json.Unmarshal([]byte(raw), &members) != nil || len(members.Members) != 2 {
 		t.Fatalf("expected exactly two members: %s", raw)
 	}
 	same, err := os.ReadFile(betaKeyPath)
@@ -515,3 +514,11 @@ while [ "$#" -gt 1 ]; do
  shift
 done
 `
+
+// versionCmd is the target's own warren command, run as `warren version`
+// under scratch directories.
+func versionCmd(home string) *exec.Cmd {
+	cmd := exec.Command(filepath.Join(home, ".local", "bin", "warren"), "version")
+	cmd.Env = scratchEnv(home)
+	return cmd
+}

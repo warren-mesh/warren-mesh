@@ -214,7 +214,14 @@ could lock itself out of the node. Such a generation:
    versions it replaced;
 2. must become **ready** within 60 s: the reconciler applied the generation,
    no role or object of it failed, every Link it touches is up, every managed
-   Program filling a role it touches runs;
+   Program filling a role it touches runs its new spec. A Program the
+   generation stopped or deleted must instead have no process left, because
+   its Link still carries sessions until then. A stop, or the old process
+   of an edited plugin without `replace` (it is stopped before the new spec starts), that
+   drains past the 60 s (a Program's `stopTimeout` may be up to 10 minutes, a
+   deleted one gets 20 s) rolls back with `ready deadline passed: <program>
+   still stopping` (`old spec still stopping` for an edit), and the rollback
+   starts the Program again;
 3. at ready the node closes its peer channels to the principal (service
    streams stay), and the side that dialled redials at once;
 4. must then be **confirmed** within 120 s (or the request's
@@ -245,7 +252,7 @@ request intake limit, the 24 hour request expiry and the 30 minute guard
 window. The NodePolicy request of a key granted `*` by an exact-key rule always
 goes first. The rollback penalty is held in memory only: a restart forgets it
 (only rollbacks done during recovery set it again), and Distribution guards are
-not part of the request ordering. `warren status` lists open guards; `apply|delete|stop|start
+not part of the request ordering. `warren status` lists open guards (the GUARDS table, `guards` with `-o json`); `apply|delete|stop|start
 --node` wait for a guarded change's confirm or rollback (`guard` in the
 answer). No guard applies when the principal is the node itself.
 
@@ -271,8 +278,8 @@ open; selected nodes in no wave form the last wave. It waits
 version. Wave n opens when every key of the earlier waves has published
 healthy evidence for the attempt (the Rollout uid and the Distribution
 digest) or is in `skip`. **Missing evidence stalls** (a sleeping laptop);
-`warren rollout skip <rollout> <node>` signs a new Rollout version that skips
-it; a skipped node's failure does not stop the others either. Within an
+`warren mesh rollout skip <rollout> <node>` signs a new Rollout version that skips
+it (it prints `rollout <rollout> continues past <node>`); a skipped node's failure does not stop the others either. Within an
 attempt only `paused` and `skip` may change.
 
 Each node journals its progress before publishing it as
@@ -353,7 +360,7 @@ is no longer selected. Endorsements an operator made by hand are left alone.
 `warren-update serve` is a Program with a Service (`warren-update/2`, see
 [openapi/update.yaml](openapi/update.yaml)) and a StoreAccess role (`read:
 [Distribution, Program]`, `apply: true`). The four regular presets install
-it; in a source build, `warren add warren-update` applies the same objects
+it; in a source build, `warren node add warren-update` applies the same objects
 from the template beside the binary (`warren-update.warren.yaml`). It:
 
 1. watches its store view and, on every change and at least every
@@ -380,7 +387,7 @@ replace it through the same store API ([store-api.md](store-api.md)).
 
 ## Cleanup
 
-Hourly, or with `warren gc`: extracted bundles go unless a committed Program
+Hourly, or with `warren node gc` (which prints a line such as `gc removed 3 objects (2 bundles, 1 artifact), freed 1.2 MiB, kept 5`; `-o json` gives the lists): extracted bundles go unless a committed Program
 or an applied (current or pinned) version names them; each mesh rewrites
 `<lib>/refs/<mesh>` with what it references (committed Program artifacts,
 applied bundles and the artifacts they name, the artifacts of the pinned
@@ -418,7 +425,7 @@ concurrency:
   the refs file still counts until nothing has rewritten it for 7 days (a running
   mesh rewrites it at every collection, so a rename or a moved disk is safe);
   after that the mesh is taken as deleted, the file is removed and its binaries
-  age out like any other unreferenced artifact. `warren leave` resets the mesh's
+  age out like any other unreferenced artifact. `warren mesh leave` resets the mesh's
   refs to the seed's binaries at once. One mesh never rewrites another's refs.
   Consequence: a state directory on a drive that stays unmounted for more than 7
   days while its mesh is stopped can have its binaries collected; the mesh then

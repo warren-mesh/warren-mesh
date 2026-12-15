@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/grammar"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
-	"github.com/warren-mesh/warren-mesh/sdk/selector"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/grammar"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/selector"
 )
 
 // serviceMux is the service API on one component's service.sock.
@@ -209,12 +209,12 @@ func (r *Registry) serveStreams(l *local, w http.ResponseWriter, req *http.Reque
 		writeOpenError(w, err)
 		return
 	}
+	defer conn.CloseUnlessKept()
 	cc, err := upgrade.Accept(w, req, "warren-stream", nil)
 	if err != nil {
-		conn.Close()
 		return
 	}
-	r.pipe(sid, "origin", cc, conn)
+	r.pipe(sid, "origin", cc.Keep(), conn.Keep())
 }
 
 func writeOpenError(w http.ResponseWriter, err error) {

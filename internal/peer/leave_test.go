@@ -13,8 +13,8 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
 	"github.com/warren-mesh/warren-mesh/internal/store"
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
 )
 
 func postLeave(sender, receiver *testNode, v *object.Version, items ...*object.Version) error {
@@ -27,7 +27,7 @@ func postLeave(sender, receiver *testNode, v *object.Version, items ...*object.V
 	for _, item := range items {
 		envs = append(envs, envelope{item.Envelope})
 	}
-	_, _, err = request(c, leavePath, wireLeave{envelope{v.Envelope}, envs}, false)
+	_, err = request(c, leavePath, wireLeave{envelope{v.Envelope}, envs}, false)
 	return err
 }
 

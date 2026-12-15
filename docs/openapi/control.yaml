@@ -94,7 +94,7 @@ paths:
       summary: Prove this node's key to a node that is burrowing this host.
       description: |
         The target's installer calls this, with the nonce, target and inviter
-        key `warren burrow` passed to it, once the install is finished, and
+        key `warren node burrow` passed to it, once the install is finished, and
         prints `warren-burrow-proof <key> <signature>`. The signature is
         ed25519 by this node's key, base64url without padding, over
         "warren-burrow-proof-v1" 0x00 followed by mesh, target, inviter,
@@ -249,7 +249,7 @@ paths:
       operationId: controlRolloutSkip
       summary: Let one of this node's Rollouts continue past a node.
       description: |
-        `warren rollout skip`. A wave opens when every key of the earlier
+        `warren mesh rollout skip`. A wave opens when every key of the earlier
         waves has healthy evidence for the attempt or is in `skip`; missing
         evidence (a sleeping laptop, a departed node) stalls it. This signs a
         new version of the Rollout with the node's key added to `skip`. Only
@@ -1069,7 +1069,7 @@ components:
         member: {type: string, description: The name of the member the route led to.}
         status:
           type: string
-          enum: ["", up, no warren, not member, self, lost]
+          enum: ["", up, no warren, not member, self, lost, link down]
     Member:
       type: object
       required: [key, name, active, left]
@@ -1170,9 +1170,10 @@ components:
         digest: {type: string}
         signer: {type: string}
         seq: {type: integer}
+        generation: {type: integer, description: "The generation this node committed the object at, when this version is the committed one. Left out for a request and a staged object."}
         staged: {type: boolean}
         request: {type: boolean, description: A request (signed by another key than the target), not committed state.}
-        local: {type: boolean, description: "This node's own object as its operator applied it: staged, or committed by this node with no other author (`warren/by`), request or bundle. `warren add` changes only these."}
+        local: {type: boolean, description: "This node's own object as its operator applied it: staged, or committed by this node with no other author (`warren/by`), request or bundle. `warren node add` changes only these."}
     ChangeList:
       type: object
       required: [changes]

@@ -3,19 +3,23 @@ package daemon
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
+	"slices"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
+	"github.com/warren-mesh/warren-mesh/internal/nodekey"
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
 	"github.com/warren-mesh/warren-mesh/internal/store"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
 )
 
 type storeSocket struct {
@@ -109,6 +113,17 @@ func (d *Daemon) storeMux(ctx context.Context, role receive.StoreRole) *upgrade.
 	mux.HandleFunc("GET /v1/store/watch", func(w http.ResponseWriter, r *http.Request) {
 		d.storeView(ctx, w, r, role, true)
 	})
+	mux.HandleFunc("GET /v1/store/self", func(w http.ResponseWriter, r *http.Request) {
+		self, err := d.node.Engine().StoreSelf(role)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		upgrade.WriteJSON(w, 200, self)
+	})
+	mux.HandleFunc("POST /v1/store/keys/derive", func(w http.ResponseWriter, r *http.Request) {
+		d.storeDerive(w, r, role)
+	})
 	mux.HandleFunc("PUT /v1/store/objects", func(w http.ResponseWriter, r *http.Request) {
 		var req statusPut
 		if err := upgrade.ReadJSONLenient(r, object.MaxPayload, &req); err != nil {
@@ -133,7 +148,10 @@ func (d *Daemon) storeMux(ctx context.Context, role receive.StoreRole) *upgrade.
 			upgrade.WriteBodyError(w, err)
 			return
 		}
-		if err := d.node.Engine().StoreCanApply(role); err != nil {
+		// The check and the apply are not one step: a departure that lands
+		// between them lets this one call through, which is harmless (signing
+		// is refused while departing), as with a revocation in that window.
+		if err := d.node.Engine().StoreCanApply(role, receive.StoreWrite); err != nil {
 			writeStoreError(w, err)
 			return
 		}
@@ -156,29 +174,99 @@ func (d *Daemon) storeMux(ctx context.Context, role receive.StoreRole) *upgrade.
 	mux.HandleFunc("DELETE /v1/store/children/{name}", func(w http.ResponseWriter, r *http.Request) {
 		d.storeChild(w, r, role, true)
 	})
+	mux.HandleFunc("PUT /v1/store/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
+		d.storeSecretPut(w, r, role)
+	})
+	mux.HandleFunc("GET /v1/store/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
+		d.storeSecretGet(w, r, role)
+	})
+	mux.HandleFunc("DELETE /v1/store/secrets/{name}", func(w http.ResponseWriter, r *http.Request) {
+		d.storeSecretDelete(w, r, role)
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		upgrade.WriteError(w, 404, "unknown", "no such endpoint")
 	})
 	return mux
 }
 
+type deriveRequest struct {
+	Purpose string `json:"purpose"`
+}
+
+func (q *deriveRequest) Validate() error { return nodekey.ValidPurpose(q.Purpose) }
+
+// storeDerive answers a key for the program behind the socket. The key is
+// zeroed once encoded; the encoded copies cannot be, and nothing is logged.
+func (d *Daemon) storeDerive(w http.ResponseWriter, r *http.Request, role receive.StoreRole) {
+	var req deriveRequest
+	if err := upgrade.ReadJSONLenient(r, 4<<10, &req); err != nil {
+		upgrade.WriteBodyError(w, err)
+		return
+	}
+	key, err := d.node.Engine().StoreDerive(role, req.Purpose)
+	defer clear(key)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	upgrade.WriteJSON(w, 200, map[string]string{"purpose": req.Purpose, "key": base64.RawURLEncoding.EncodeToString(key)})
+}
+
+// maxViewNames bounds the repeated name parameter of the store view.
+const maxViewNames = 8
+
+// validViewName holds a name to the characters every object name grammar
+// uses (DNS labels, Status names with dots, base32 ids), so a name cannot
+// carry bytes that blur the cursor's framing, such as a NUL.
+func validViewName(n string) bool {
+	if n == "" || len(n) > object.MaxStatusName {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '.' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// viewNames reads the repeated name parameter: sorted, without duplicates.
+func viewNames(q url.Values) ([]string, bool) {
+	names := slices.Clone(q["name"])
+	if len(names) > maxViewNames {
+		return nil, false
+	}
+	for _, n := range names {
+		if !validViewName(n) {
+			return nil, false
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names), true
+}
+
 func (d *Daemon) storeView(ctx context.Context, w http.ResponseWriter, r *http.Request, role receive.StoreRole, watch bool) {
 	q := r.URL.Query()
 	kind, scope, since := q.Get("kind"), q.Get("scope"), q.Get("since")
-	if (kind != "" && !object.Known(kind)) || (scope != "" && object.CanonicalKey(scope) != nil) || len(since) > 64 {
-		upgrade.WriteError(w, 400, "bad-request", "invalid kind, scope or cursor")
+	names, namesOK := viewNames(q)
+	if (kind != "" && !object.Known(kind)) || (scope != "" && object.CanonicalKey(scope) != nil) || len(since) > 64 || !namesOK {
+		upgrade.WriteError(w, 400, "bad-request", "invalid kind, scope, name or cursor")
 		return
 	}
 	wait := time.NewTimer(25 * time.Second)
 	defer wait.Stop()
 	for {
-		items, changed, err := d.node.Engine().StoreView(role, kind, scope)
+		items, changed, err := d.node.Engine().StoreView(role, kind, scope, names)
 		if err != nil {
 			writeStoreError(w, err)
 			return
 		}
 		h := sha256.New()
 		h.Write([]byte(role.UID + "\n" + kind + "\n" + scope + "\n"))
+		for _, n := range names {
+			h.Write([]byte(n + "\x00"))
+		}
 		for _, v := range items {
 			h.Write(v.Digest[:])
 		}
@@ -246,9 +334,14 @@ func (d *Daemon) storeChild(w http.ResponseWriter, r *http.Request, role receive
 }
 
 func writeStoreError(w http.ResponseWriter, err error) {
+	var ce *changeError
 	switch {
+	case errors.As(err, &ce):
+		fail(w, ce.status, ce.code, ce.err)
 	case errors.Is(err, receive.ErrStoreAccess):
 		fail(w, 403, "refused", err)
+	case errors.Is(err, receive.ErrNoKey):
+		fail(w, 503, "not-available", err)
 	case errors.Is(err, store.ErrNotFound):
 		fail(w, 404, "no-target", err)
 	case errors.Is(err, object.ErrInvalid), errors.Is(err, object.ErrUnknownField):

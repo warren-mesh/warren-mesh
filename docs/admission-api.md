@@ -5,7 +5,7 @@ The API as OpenAPI: [admission.yaml](openapi/admission.yaml). A body with a fiel
 An **admission plugin** answers one question, once per new node: should this
 key become a member with this name? It is asked only for keys Warren does not
 know. Implemented by `internal/admission` (Warren's side) and
-[sdk/admission](../sdk/admission) (the plugin's side); `warren-tailscale` is the
+[sdk/go/admission](../sdk/go/admission) (the plugin's side); `warren-tailscale` is the
 plugin that ships.
 
 ## Socket and session
@@ -111,6 +111,6 @@ tailnet name, and otherwise accepts with the machine's name. An `out` check
 with no claim (the joiner dialed an address from an invite) is judged by the
 tag alone. The default tag is `tag:warren`; the Link's shared `tag` changes it.
 So with Tailscale a node's name is its tailnet machine name, and `--node` on
-`invite`, `join`, `install` or `burrow` must equal it. What the tailnet needs
+`mesh invite`, `mesh join`, `node install` or `node burrow` must equal it. What the tailnet needs
 and how to turn the plugin on and join through it is in
 [install.md](install.md#tailscale).

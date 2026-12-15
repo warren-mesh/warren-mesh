@@ -3,7 +3,7 @@
 The supervisor is a separate program. It starts Warren, makes Warren's desired
 Program set true, and owns process identity, adoption, logs, boot entries and
 Warren's self-update deadlines. The Go SDK is
-`github.com/warren-mesh/warren-mesh/sdk/supervisor`. Implement its `Backend` and
+`github.com/warren-mesh/warren-mesh/sdk/go/supervisor`. Implement its `Backend` and
 `Boot` interfaces to use the shared command, instance and update logic. The
 wire API also supports supervisors written in other languages: such a
 supervisor must report the status of running programs again every few
@@ -151,8 +151,10 @@ most 64 unaccepted ended instances per program; older ones are left to
 that sweep.
 
 The supervisor records the launch before starting a process and sets
-`WARREN_LAUNCH`, `WARREN_MESH`, `WARREN_PROGRAM_DIR` and
-`WARREN_INSTANCE`. It registers the instance and nonce so Warren can
+`WARREN_LAUNCH`, `WARREN_MESH`, `WARREN_PROGRAM_DIR`,
+`WARREN_PROGRAM_STATE_DIR` (`<state>/programs/<program>`, in the mesh's state
+directory, made by Warren and kept across reboots) and `WARREN_INSTANCE`. A
+Program's own `env` cannot set any of these. It registers the instance and nonce so Warren can
 create the instance directory before launch. The Service listens on the
 instance's `in.sock`. Service requests include `X-Warren-Instance`.
 Omitting it is allowed when only one instance is registered.
@@ -211,7 +213,7 @@ The Status always carries its state (when that is a valid one).
 ### Observing a launch's process
 
 Both first-party backends answer "is this launch's process running?" with
-one primitive, `internal/procobs`, which the SDK exports to plugins as
+one primitive, `sdk/go/internal/procobs`, which the SDK exports to plugins as
 `process.Observe`. Its verdict is one of five, and it never depends on the
 order in which a process's files were read:
 
@@ -319,10 +321,10 @@ the pre-attempt generation, its phase, the pinned snapshot, and deadlines.
 1. The local trigger journals the candidate hash, principal and base before
    the supervisor records the intent. The supervisor gets a consistent
    database and journal copy and runs the hash-verified candidate's
-   `check-upgrade --db <copy>`. This command runs migrations and replay on
+   `node check-upgrade --db <copy>`. This command runs migrations and replay on
    isolated data. Pass `--journal` for the journal to check. The supervisor
    first asks the running binary which journal format it writes
-   (`warren journal-info`) and passes it as `--old-journal`, so a
+   (`warren node journal-info`) and passes it as `--old-journal`, so a
    candidate that would write a journal its predecessor cannot replay is
    refused before the attempt starts. A manual rollback check adds
    `--read-only`.
@@ -358,7 +360,7 @@ install so Warren reopens the same library at boot.
 
 ## Operator commands
 
-- `warren install --supervisor <name-or-path>` installs the local role or
+- `warren node install --supervisor <name-or-path>` installs the local role or
   switches to a different supervisor. It hands a temporary seed input to
   the plugin's `install --seed <file> --mesh <mesh>`. The plugin owns the
   boot entry. `--print` displays the entry. The CLI stores initial binaries
@@ -366,19 +368,19 @@ install so Warren reopens the same library at boot.
   ([install.md](install.md)).
 - Switching journals the old seed and candidate identities in a durable
   local record before running the old plugin's `uninstall --mesh <mesh>`.
-  Run `warren install` again to resume. Before touching the old supervisor
+  Run `warren node install` again to resume. Before touching the old supervisor
   it verifies the candidate and has it build its boot entry without
   installing. On failure it removes the partial candidate, or, when the
   candidate cannot uninstall itself, reinstalls the old seed and boot entry
   anyway and reports the failure. The switch
   completes after the candidate starts Warren and completes the
   seed-authenticated handshake.
-- `warren uninstall --mesh <mesh> [--force] [--no-backup]` removes the mesh
+- `warren node uninstall --mesh <mesh> [--force] [--no-backup]` removes the mesh
   from the host. It runs the installed plugin's `uninstall --mesh <mesh>`,
   which removes the boot entry and stops the programs and Warren (from the
   installed seed, so it needs no knowledge of the backend in the CLI), then
   removes the state, runtime and refs Warren owns ([install.md](install.md#uninstall)).
-- `warren db rollback [--to <snapshot-id>] [--previous]` defaults to the
+- `warren node db rollback [--to <snapshot-id>] [--previous]` defaults to the
   most recent retained snapshot and current binary. It refuses an open
   guard or attempt. The selected binary must replay the snapshot and
   journal in an isolated check. A successful request schedules restore and
@@ -397,8 +399,8 @@ install so Warren reopens the same library at boot.
   truncated when it grows past 64 MiB and goes on with a line that says
   so; on Windows, where the log is opened for appending only, it is not.
 
-Both supervisors are built on [sdk/supervisor](../sdk/supervisor);
-`warren-exec` runs programs with [sdk/supervisor/process](../sdk/supervisor/process).
+Both supervisors are built on [sdk/go/supervisor](../sdk/go/supervisor);
+`warren-exec` runs programs with [sdk/go/supervisor/process](../sdk/go/supervisor/process).
 `warren-systemd` uses a systemd user boot entry. `warren-exec` uses a
 systemd user entry on Linux and a LaunchAgent on macOS. Its Windows install
 starts the supervisor and prints the Scheduled Task registration command.

@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/warren-mesh/warren-mesh/sdk/link"
-	"github.com/warren-mesh/warren-mesh/sdk/link/bootstrap"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link/bootstrap"
 
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
 )
 
 // TestMain lets the test binary stand in for a temporary bootstrap plugin:

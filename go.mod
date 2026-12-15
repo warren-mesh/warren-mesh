@@ -1,6 +1,6 @@
 module github.com/warren-mesh/warren-mesh
 
-go 1.26.0
+go 1.26.3
 
 require (
 	aead.dev/minisign v0.3.0
@@ -20,3 +20,7 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+require github.com/warren-mesh/warren-mesh/sdk/go v0.1.2
+
+replace github.com/warren-mesh/warren-mesh/sdk/go => ./sdk/go

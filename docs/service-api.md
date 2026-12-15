@@ -23,6 +23,35 @@ directory). In it:
 | `to/<service>@<node>.sock` | Warren | With `sockets.to: true`, one socket per target that matches `reach`. |
 | `$WARREN_INSTANCE/secrets/<secret>/<value>` | Warren | The Program's `as: file` secrets (0600), see [secrets.md](secrets.md). |
 
+### The state directory
+
+A Program (not an ExternalProgram, and not Warren itself) also gets
+`WARREN_PROGRAM_STATE_DIR`, for example
+`~/.local/state/warren/default/programs/chat`: a directory that, unlike the
+program directory under the runtime directory, survives reboots. Warren makes
+it (mode 0700) when the Program is first added, committed or staged, and
+checks it on every full pass. A wrong mode on a directory you own is
+repaired; a symlink or a directory of another owner is left alone, the Program
+is not started and its status says `state directory <path> is not private to
+the user`. Warren writes nothing there afterwards, and sets no quota. A
+supervisor that does not set the variable leaves the program without it: treat
+that as "no persistent state".
+
+Warren makes the directory: do not create it. If it is missing, you have no
+persistent state (a program that makes it again leaves an orphan that a later
+Program of that name inherits).
+
+The directory goes only when this node commits a delete of the Program, and
+then only after every instance that ran with it has ended. A Program added
+again usually starts empty, but do not assume it: one added again before
+Warren noticed the delete (both committed within one pass), after a crash or
+restart that came between the delete and Warren noticing it, after a staged
+Program was dropped before the node joined, or in place of an ExternalProgram
+of that name, keeps what is there. A `warren node db rollback`, a self-update rollback or a dropped
+stage deletes nothing, and the directory is not rolled back with the database:
+a program must accept state that is newer than the database. `warren mesh leave`
+and `warren node uninstall` remove it with the rest of the mesh's state.
+
 A Service selects callers with `allow` and targets with `reach`. Each list
 combines rules with OR. A rule is an address glob or a map whose set fields
 must all match. An empty `allow` lets in the local operator. An empty
@@ -252,7 +281,7 @@ hosting key, labels, or verification result. A callee uses the full pinned
 uid to verify a caller, so independent founders can use the same name.
 The operator can apply a `ServiceName` with `spec: {}`, read its uid with
 `warren get ServiceName <name>`, then run
-`warren endorse <node> ServiceName:<uid>` from a node holding the claim.
+`warren mesh endorse <node> ServiceName:<uid>` from a node holding the claim.
 Append `revoke` to revoke the endorsement. The same command accepts
 `label:<key>=<value>` claims.
 
@@ -375,7 +404,7 @@ per remote member in each direction.
 
 ## The Go client
 
-`github.com/warren-mesh/warren-mesh/sdk/client` wraps the calls above. It sends
+`github.com/warren-mesh/warren-mesh/sdk/go/client` wraps the calls above. It sends
 `X-Warren-Instance` from `WARREN_INSTANCE` (`i1` when unset).
 
 ```go
@@ -392,7 +421,7 @@ c, err := client.New("")   // "" means $WARREN_PROGRAM_DIR
 | `c.Redial(ctx, address, protocol, func(net.Conn) error)` | Keeps one stream open: dials again with backoff whenever it ends (a Warren restart cuts every stream). |
 | `c.Listen(ctx, func(*Stream))` | Serves `in.sock`: answers `101` for every stream and calls the function in its own goroutine. `Stream` is a `net.Conn` with `From`, `To`, `Protocol`, `Labels`, `CallerKey`, `Verified` and `ID`. |
 | `c.ListenFunc(ctx, accept, handle)` | `Listen` where `accept(from, protocol)` may refuse a stream with a status of 400 or above (code `refused`) before it is handed over. |
-| `client.CloseWrite(conn)` | Half close, for a stream or any connection that supports it. |
+| `client.CloseWrite(conn)` | Half close, for a stream or any connection that supports it. A connection with no `CloseWrite`, or one whose `CloseWrite` reports `errors.ErrUnsupported`, is closed instead. Any other error is returned and the connection stays open. |
 | `c.Secret(ctx, name) (Secret, error)` | `GET /v1/secrets/<name>`: `Data` holds the values as bytes; clear them when done. |
 | `c.Secrets(ctx, since)` | `GET /v1/secrets`; with a `since` version it holds until the list changes. |
 

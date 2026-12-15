@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/warren-mesh/warren-mesh/internal/admission"
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
 	"github.com/warren-mesh/warren-mesh/internal/invite"
 	"github.com/warren-mesh/warren-mesh/internal/linkapi"
 	"github.com/warren-mesh/warren-mesh/internal/member"
@@ -31,8 +30,11 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/peer"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
 	"github.com/warren-mesh/warren-mesh/internal/store"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
-	"github.com/warren-mesh/warren-mesh/sdk/selector"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/joined"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/own"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/selector"
 )
 
 // Config is where a node keeps things. Both directories belong to one mesh
@@ -74,7 +76,10 @@ type Node struct {
 	askedView *member.View
 	// beforeLearnLock, for tests, runs in learnRoute before the learn lock.
 	beforeLearnLock atomic.Pointer[func()]
-	joins           chan struct{} // admission checks running at once
+	// inSetRoutes, for tests, runs at the top of setRoutes, which a link's
+	// request goroutine calls (also, as the link closes, with nil routes).
+	inSetRoutes atomic.Pointer[func(rs []linkapi.Route)]
+	joins       chan struct{} // admission checks running at once
 	// afterSponsor, for tests, runs once the endorsement for a join that
 	// spent an invite was signed (or failed to be), before the answer.
 	afterSponsor func(peer.JoinRequest, error)
@@ -99,24 +104,29 @@ type Node struct {
 // spawn runs f in a goroutine Close waits for. It reports false, without
 // running f, once Close has begun.
 func (n *Node) spawn(f func()) bool {
+	if !n.enter() {
+		return false
+	}
+	joined.Go(&n.wg, f)
+	return true
+}
+
+// enter counts one more piece of work Close waits for; the caller calls
+// n.wg.Done when it ends. False once Close has begun.
+func (n *Node) enter() bool {
 	n.mu.Lock()
+	defer n.mu.Unlock()
 	if n.closed {
-		n.mu.Unlock()
 		return false
 	}
 	n.wg.Add(1)
-	n.mu.Unlock()
-	go func() {
-		defer n.wg.Done()
-		f()
-	}()
 	return true
 }
 
 // under returns ctx ended also when the node closes.
 func (n *Node) under(ctx context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(n.ctx, cancel)
+	stop := context.AfterFunc(n.ctx, cancel) // own:ok cancels a context, no connection is involved
 	return ctx, func() { stop(); cancel() }
 }
 
@@ -133,8 +143,9 @@ type routeState struct {
 	name     string
 	key      string // the key that answered on this route, "" if unknown
 	next     time.Time
+	failedAt time.Time // last failed stream dial, cleared by a successful dial or stream
 	back     time.Duration
-	status   string // "", "no warren", "not member", "up", "lost", "self"
+	status   string // "", "no warren", "not member", "up", "lost", "self", "link down"
 	inflight bool
 }
 
@@ -380,10 +391,16 @@ func (n *Node) AddLink(ctx context.Context, id, program, dir string, sections ..
 	if err != nil {
 		return "", err
 	}
-	ctx, stop := n.under(context.WithValue(ctx, linkCtx{}, [2]string{id, program}))
+	// The sessions answered on the link run over it (peer.SessionLinks).
+	ctx, stop := n.under(peer.WithVia(context.WithValue(ctx, linkCtx{}, [2]string{id, program}), id))
 	srv := linkapi.New(id, filepath.Join(dir, "dial.sock"), linkapi.Handlers{
 		Routes: func(rs []linkapi.Route) { n.setRoutes(id, rs) },
-		Incoming: func(c net.Conn, addr string, done func()) {
+		// The requests that call Routes and Incoming are counted: Close
+		// closes the links first, which ends the held ones, then waits.
+		Wrap: func(h http.Handler) http.Handler {
+			return joined.Handler(&n.wg, n.enter, h, upgrade.ErrorHandler(http.StatusServiceUnavailable, "not-available", "shutting down"))
+		},
+		Incoming: func(c *own.Conn, addr string, done func()) {
 			if !n.spawn(func() { n.peer.Incoming(ctx, c, addr, done) }) {
 				done()
 				_ = c.Close()
@@ -451,6 +468,9 @@ func (n *Node) link(id string) *link {
 }
 
 func (n *Node) setRoutes(id string, rs []linkapi.Route) {
+	if hook := n.inSetRoutes.Load(); hook != nil {
+		(*hook)(rs)
+	}
 	n.pruneLearned() // before mu: it takes the learn lock first
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -464,6 +484,16 @@ func (n *Node) setRoutes(id string, rs []linkapi.Route) {
 	}
 	for _, r := range rs {
 		n.reported[routeKey{id, r.Address}] = true
+	}
+	if rs != nil {
+		// The link is up (nil says it went down): its routes that were
+		// found with it down are not known to be anything yet, until
+		// their next look.
+		for k, st := range n.routes {
+			if k.link == id && st.status == "link down" {
+				st.status = ""
+			}
+		}
 	}
 	keep := map[routeKey]bool{}
 	for k, key := range n.pinned {
@@ -504,15 +534,20 @@ func (n *Node) setRoutes(id string, rs []linkapi.Route) {
 // Run dials routes, keeps channels to members and runs the store's periodic
 // maintenance until ctx ends.
 func (n *Node) Run(ctx context.Context) {
-	// Run is itself counted: Close ends it and waits for it.
-	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
+	// The loop is a counted goroutine of the node (Close ends it and waits
+	// for it); Run only blocks until it has ended. Run is not counted
+	// itself: its caller's frames are the caller's own.
+	done := make(chan struct{})
+	if !n.spawn(func() {
+		defer close(done)
+		n.run(ctx)
+	}) {
 		return
 	}
-	n.wg.Add(1)
-	n.mu.Unlock()
-	defer n.wg.Done()
+	<-done
+}
+
+func (n *Node) run(ctx context.Context) {
 	ctx, cancel := n.under(ctx)
 	defer cancel()
 	n.spawn(func() {
@@ -593,6 +628,20 @@ func (n *Node) dialPeer(ctx context.Context, k routeKey) {
 	}
 	key := st.key
 	n.mu.Unlock()
+	if !linkUp(l) {
+		// The link's program is stopped or has not come up: the route
+		// carries nothing and is not dialled. It stays (a pinned or learned
+		// route outlives its link's program) and is looked at again in a
+		// second, or when its backoff ends if that is later, so a link that
+		// goes down and up does not cut a long backoff short.
+		n.mu.Lock()
+		if st := n.routes[k]; st != nil {
+			st.inflight, st.status = false, "link down"
+			st.next = later(st.next, n.cfg.Now().Add(time.Second))
+		}
+		n.mu.Unlock()
+		return
+	}
 	view := n.engine.State().Members
 	if key == "" {
 		var err error
@@ -613,7 +662,7 @@ func (n *Node) dialPeer(ctx context.Context, k routeKey) {
 		}
 		n.mu.Lock()
 		if st := n.routes[k]; st != nil {
-			st.key = key
+			st.key, st.failedAt = key, time.Time{}
 		}
 		n.mu.Unlock()
 	}
@@ -625,7 +674,7 @@ func (n *Node) dialPeer(ctx context.Context, k routeKey) {
 		n.wait(k, "up")
 		return
 	}
-	s, err := n.peer.Connect(ctx, l.srv, k.address, key)
+	s, err := n.peer.Connect(peer.WithVia(ctx, k.link), l.srv, k.address, key)
 	if err != nil {
 		n.mu.Lock()
 		if st := n.routes[k]; st != nil && (!view.Active(key) || errors.Is(err, peer.ErrKeyMismatch)) {
@@ -642,10 +691,13 @@ func (n *Node) dialPeer(ctx context.Context, k routeKey) {
 		return
 	}
 	n.mu.Lock()
-	if st := n.routes[k]; st != nil {
+	if current := n.routes[k]; current != nil {
 		// Failed dials may have grown the delay far past what a redial
 		// after this session may use.
-		st.status, st.back = "up", min(st.back, 30*time.Second)
+		current.status, current.back = "up", min(current.back, 30*time.Second)
+		if current == st && current.key == key {
+			current.failedAt = time.Time{}
+		}
 	}
 	n.mu.Unlock()
 	upAt := time.Now() // monotonic: the lifetime is not a wall clock step
@@ -691,6 +743,13 @@ func redialPlan(guardClosed bool, lived, back time.Duration) (time.Duration, boo
 // redialAfter is how long a session must have lasted to be redialled at once.
 const redialAfter = 5 * time.Second
 
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
 // wait leaves a route alone for a second without growing its backoff.
 func (n *Node) wait(k routeKey, status string) {
 	n.mu.Lock()
@@ -708,48 +767,144 @@ func (n *Node) PeerClient(key string) *http.Client { return n.peer.PeerClient(ke
 // PeersUp is the keys with a peer session up.
 func (n *Node) PeersUp() []string { return n.peer.PeersUp() }
 
-// RouteTo is a route that led to key, if any.
+// RouteTo is the first route a new channel to key tries (routesTo), if any.
 func (n *Node) RouteTo(key string) (id, address string, ok bool) {
+	rs := n.routesTo(key)
+	if len(rs) == 0 {
+		return "", "", false
+	}
+	return rs[0].link, rs[0].address, true
+}
+
+const streamRouteRetryAfter = 30 * time.Second
+
+// routesTo is the routes that led to key on a link that is up, in the order
+// a new channel tries them: a route on a link that a session with key runs
+// over first, then one that is up. Among otherwise equal routes, those with
+// a recent failed stream dial come last. Link and address break ties.
+func (n *Node) routesTo(key string) []routeKey {
+	via := n.peer.SessionLinks(key)
+	up := n.linksUp()
+	type ranked struct {
+		k    routeKey
+		rank int
+	}
+	var rs []ranked
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	now := n.cfg.Now()
 	for k, st := range n.routes {
-		if st.key != key {
+		if st.key != key || !up[k.link] {
 			continue
 		}
-		if st.status == "up" {
-			return k.link, k.address, true
+		rank := 0
+		if slices.Contains(via, k.link) {
+			rank += 4
 		}
-		id, address, ok = k.link, k.address, true
+		if st.status == "up" {
+			rank += 2
+		}
+		if st.failedAt.IsZero() || !now.Before(st.failedAt.Add(streamRouteRetryAfter)) {
+			rank++
+		}
+		rs = append(rs, ranked{k, rank})
 	}
-	return id, address, ok
+	n.mu.Unlock()
+	slices.SortFunc(rs, func(a, b ranked) int {
+		if c := b.rank - a.rank; c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.k.link, b.k.link); c != 0 {
+			return c
+		}
+		return strings.Compare(a.k.address, b.k.address)
+	})
+	out := make([]routeKey, len(rs))
+	for i, r := range rs {
+		out[i] = r.k
+	}
+	return out
+}
+
+// linksUp is the links that are up, by id.
+func (n *Node) linksUp() map[string]bool {
+	n.mu.Lock()
+	links := make([]*link, 0, len(n.links))
+	for _, l := range n.links {
+		links = append(links, l)
+	}
+	n.mu.Unlock()
+	up := make(map[string]bool, len(links))
+	for _, l := range links {
+		up[l.id] = linkUp(l)
+	}
+	return up
+}
+
+func linkUp(l *link) bool {
+	_, up := l.srv.Up()
+	return up
 }
 
 // OpenStream opens a new channel to member key on a direct route and sends a
-// stream open with hdr; on 101 it returns the stream connection.
-func (n *Node) OpenStream(ctx context.Context, key string, hdr http.Header) (net.Conn, error) {
-	id, addr, ok := n.RouteTo(key)
-	if !ok {
+// stream open with hdr; on 101 it returns the stream connection. It tries the
+// routes in the order of routesTo and goes on to the next on a peer.RouteError,
+// which means the dial failed before the open was sent.
+func (n *Node) OpenStream(ctx context.Context, key string, hdr http.Header) (*own.Conn, error) {
+	rs := n.routesTo(key)
+	if len(rs) == 0 {
 		// The session may be the other side's dial: this node's own routes
 		// are then not identified yet. Do it now.
 		n.identifyRoutes(ctx)
-		id, addr, ok = n.RouteTo(key)
+		rs = n.routesTo(key)
 	}
-	l := n.link(id)
-	if !ok || l == nil {
+	if len(rs) == 0 {
 		return nil, &upgrade.Error{Status: 502, Code: "offline", Detail: "no direct route to " + n.NameOf(key)}
 	}
-	c, err := n.peer.OpenStream(ctx, l.srv, addr, key, hdr)
-	if err != nil {
+	var last error
+	tried := 0
+	for _, k := range rs {
+		n.mu.Lock()
+		l, st := n.links[k.link], n.routes[k]
+		current := l != nil && st != nil && st.key == key
+		n.mu.Unlock()
+		if !current {
+			continue
+		}
+		tried++
+		c, err := n.peer.OpenStream(ctx, l.srv, k.address, key, hdr)
+		var re *peer.RouteError
+		dialFailed := errors.As(err, &re)
+		if err == nil || dialFailed {
+			n.mu.Lock()
+			if n.routes[k] == st && st.key == key && n.links[k.link] == l {
+				if err == nil {
+					st.failedAt = time.Time{}
+				} else if ctx.Err() == nil {
+					st.failedAt = n.cfg.Now()
+				}
+			}
+			n.mu.Unlock()
+		}
+		if err == nil {
+			return c, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if dialFailed {
+			last = fmt.Errorf("%s:%s: %w", k.link, k.address, err)
+			continue
+		}
 		var ue *upgrade.Error
 		if errors.As(err, &ue) {
 			return nil, ue
 		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		return nil, &upgrade.Error{Status: 502, Code: "offline", Detail: err.Error()}
 	}
-	return c, nil
+	if last == nil {
+		return nil, &upgrade.Error{Status: 502, Code: "offline", Detail: "no direct route to " + n.NameOf(key)}
+	}
+	return nil, &upgrade.Error{Status: 502, Code: "offline", Detail: fmt.Sprintf("%d routes tried, the last: %v", tried, last)}
 }
 
 // identifyRoutes learns the key behind every route that has none yet.
@@ -764,7 +919,7 @@ func (n *Node) identifyRoutes(ctx context.Context) {
 	n.mu.Unlock()
 	for _, k := range todo {
 		l := n.link(k.link)
-		if l == nil {
+		if l == nil || !linkUp(l) {
 			continue
 		}
 		key, err := n.peer.Identify(ctx, l.srv, k.address)
@@ -773,7 +928,7 @@ func (n *Node) identifyRoutes(ctx context.Context) {
 		}
 		n.mu.Lock()
 		if st := n.routes[k]; st != nil && st.key == "" {
-			st.key = key
+			st.key, st.failedAt = key, time.Time{}
 		}
 		n.mu.Unlock()
 	}
@@ -790,6 +945,7 @@ type Route struct {
 
 // Routes is every known route.
 func (n *Node) Routes() []Route {
+	up := n.linksUp()
 	n.mu.Lock()
 	out := []Route{}
 	for k, st := range n.routes {
@@ -797,6 +953,13 @@ func (n *Node) Routes() []Route {
 	}
 	n.mu.Unlock()
 	for i := range out {
+		// Link liveness comes from the snapshot. A probe that saw the link
+		// down can race with a reconnect and store an outdated status.
+		if !up[out[i].Link] {
+			out[i].Status = "link down"
+		} else if out[i].Status == "link down" {
+			out[i].Status = ""
+		}
 		if out[i].Member != "" {
 			out[i].Member = n.NameOf(out[i].Member)
 		}

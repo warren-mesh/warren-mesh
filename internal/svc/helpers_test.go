@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,11 +18,12 @@ import (
 
 	"github.com/warren-mesh/warren-mesh/internal/mesh"
 	"github.com/warren-mesh/warren-mesh/internal/object"
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
-	"github.com/warren-mesh/warren-mesh/sdk/link"
-	"github.com/warren-mesh/warren-mesh/sdk/link/tcplink"
-	"github.com/warren-mesh/warren-mesh/sdk/selector"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/own"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link/tcplink"
+	"github.com/warren-mesh/warren-mesh/sdk/go/selector"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
 )
 
 type tnode struct {
@@ -167,6 +169,13 @@ type inbound struct {
 // and runs h; with refuse set it answers that status instead.
 func serveIn(t testing.TB, n *tnode, id string, h func(in inbound, c net.Conn)) {
 	t.Helper()
+	serveInRaw(t, n, id, func(in inbound, _, c net.Conn) { h(in, c) })
+}
+
+// serveInRaw is serveIn whose handler also gets the accepted socket itself,
+// for a test that acts on the descriptor.
+func serveInRaw(t testing.TB, n *tnode, id string, h func(in inbound, raw, c net.Conn)) {
+	t.Helper()
 	ln, err := net.Listen("unix", filepath.Join(n.dir(id), Instance, "in.sock"))
 	if err != nil {
 		t.Fatal(err)
@@ -186,7 +195,17 @@ func serveIn(t testing.TB, n *tnode, id string, h func(in inbound, c net.Conn)) 
 					return
 				}
 				fmt.Fprint(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: warren-stream\r\n\r\n")
-				h(inbound{req.Header.Get(HeaderFrom), req.Header.Get(HeaderTo), req.Header.Get(HeaderProtocol), req.Header.Get(HeaderStream), req.Header.Get(HeaderCallerKey), req.Header.Get(HeaderVerified)}, upgrade.Wrap(c, br))
+				// The handler gets the bare connection unless bytes are buffered behind
+				// the request, in which case an own.Conn that replays them first
+				// (TestServeInRawReplaysBytesBehindTheRequest). The bare one keeps a
+				// benchmark through this server measuring the daemon, not this server.
+				var hc net.Conn = c
+				if br.Buffered() > 0 {
+					oc := own.Wrap(c) // own:ok a test server hands the connection to its handler
+					oc.Unread(br)
+					hc = oc
+				}
+				h(inbound{req.Header.Get(HeaderFrom), req.Header.Get(HeaderTo), req.Header.Get(HeaderProtocol), req.Header.Get(HeaderStream), req.Header.Get(HeaderCallerKey), req.Header.Get(HeaderVerified)}, c, hc)
 			}()
 		}
 	}()
@@ -213,12 +232,12 @@ func openStream(sock, to, proto string) (net.Conn, error) {
 	req, _ := http.NewRequest("POST", "http://warren/v1/service/streams", nil)
 	req.Header.Set(HeaderTo, to)
 	req.Header.Set(HeaderProtocol, proto)
-	sc, _, err := upgrade.Dial(c, req, "warren-stream")
-	if err != nil {
-		c.Close()
+	oc := own.Wrap(c) // own:ok a test client owns the connection it dialed
+	if _, err := upgrade.Dial(oc, req, "warren-stream"); err != nil {
+		oc.Close()
 		return nil, err
 	}
-	return sc, nil
+	return oc, nil
 }
 
 // roundTrip sends msg, half-closes, and reads the answer to EOF.
@@ -229,7 +248,7 @@ func roundTrip(t testing.TB, c net.Conn, msg string) string {
 	if _, err := c.Write([]byte(msg)); err != nil {
 		t.Fatal(err)
 	}
-	if err := upgrade.CloseWrite(c); err != nil {
+	if err := closeWrite(c); err != nil {
 		t.Fatal(err)
 	}
 	b, err := io.ReadAll(c)
@@ -257,7 +276,15 @@ func httpGetJSON(t testing.TB, sock, path string, v any) int {
 
 func bufioReader(r io.Reader) *bufio.Reader { return bufio.NewReader(r) }
 
-func closeWrite(c net.Conn) error { return upgrade.CloseWrite(c) }
+// closeWrite half-closes c, or closes it when it cannot half close.
+func closeWrite(c net.Conn) error {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		if err := cw.CloseWrite(); !errors.Is(err, errors.ErrUnsupported) {
+			return err
+		}
+	}
+	return c.Close()
+}
 
 func rules(addresses ...string) selector.PeerRules {
 	out := make(selector.PeerRules, 0, len(addresses))
@@ -277,4 +304,37 @@ func publish(t *testing.T, n *tnode, kind, name string, spec any) *object.Versio
 		t.Fatal(err)
 	}
 	return v
+}
+
+// A client that sends bytes in the same write as the request, before the 101,
+// has them delivered to the handler first: serveInRaw's buffered branch puts
+// them back with Unread.
+func TestServeInRawReplaysBytesBehindTheRequest(t *testing.T) {
+	n := &tnode{rt: t.TempDir()}
+	if err := os.MkdirAll(filepath.Join(n.dir("b"), Instance), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan string, 1)
+	serveInRaw(t, n, "b", func(_ inbound, _, c net.Conn) {
+		defer c.Close()
+		buf := make([]byte, len("behind the request"))
+		n, _ := io.ReadFull(c, buf)
+		got <- string(buf[:n])
+	})
+	c, err := net.Dial("unix", filepath.Join(n.dir("b"), Instance, "in.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if _, err := io.WriteString(c, "POST /v1/stream HTTP/1.1\r\nHost: w\r\n\r\nbehind the request"); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing more comes: a handler that was not given the bytes reads the
+	// end at once and fails here, instead of waiting for them.
+	if err := c.(*net.UnixConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := testwait.Recv(t, got, "the handler to read the bytes behind the request"); !ok || s != "behind the request" {
+		t.Fatalf("handler read %q", s)
+	}
 }

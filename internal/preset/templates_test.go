@@ -12,10 +12,11 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/warren-mesh/warren-mesh/sdk/version"
+	"github.com/warren-mesh/warren-mesh/internal/testbin"
+	"github.com/warren-mesh/warren-mesh/sdk/go/version"
 )
 
-// The `warren add` template beside each plugin binary applies the same
+// The `warren node add` template beside each plugin binary applies the same
 // objects as the regular presets: a node set up either way has the same
 // Programs, Links, Admissions, Services and StoreAccess roles, apart from
 // how a Program names its binary (a preset by artifact, add by path). In
@@ -24,8 +25,8 @@ import (
 // its own.
 func TestTemplatesMatchPresets(t *testing.T) {
 	dir := t.TempDir()
-	plugins := map[string]string{"warren-link-tcp": "tcp", "warren-link-ssh": "ssh", "warren-tailscale": "tailscale", "warren-update": "update"}
-	for _, name := range []string{"warren", "warren-systemd", "warren-link-tcp", "warren-link-ssh", "warren-tailscale", "warren-update"} {
+	plugins := map[string]string{"warren-link-tcp": "tcp", "warren-link-ssh": "ssh", "warren-tailscale": "tailscale", "warren-update": "update", "warren-link-wireguard-netstack": "wireguard-netstack"}
+	for _, name := range []string{"warren", "warren-systemd", "warren-link-tcp", "warren-link-ssh", "warren-link-wireguard-netstack", "warren-tailscale", "warren-update"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -60,7 +61,7 @@ func TestTemplatesMatchPresets(t *testing.T) {
 		preset[o.Kind+"/"+o.Metadata.Name] = normal(t, o.Spec)
 	}
 	for binary, program := range plugins {
-		file := filepath.Join("..", "..", "cmd", binary, binary+".warren.yaml")
+		file := testbin.Template(t, binary)
 		raw, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)

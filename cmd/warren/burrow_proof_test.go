@@ -18,11 +18,11 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/bundle"
 	"github.com/warren-mesh/warren-mesh/internal/burrowproof"
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
 	"github.com/warren-mesh/warren-mesh/internal/nodekey"
 	"github.com/warren-mesh/warren-mesh/internal/preset"
-	"github.com/warren-mesh/warren-mesh/sdk/link/bootstrap"
-	"github.com/warren-mesh/warren-mesh/sdk/version"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link/bootstrap"
+	"github.com/warren-mesh/warren-mesh/sdk/go/version"
 )
 
 // fakeTarget is a bootstrap link whose "target" is a function: it gets the
@@ -122,7 +122,7 @@ func newProofHarness(t *testing.T, a burrowAttempt) *proofHarness {
 
 	// Dummy artifacts and a preset signed by a throwaway key.
 	bins := t.TempDir()
-	for _, name := range []string{"warren", "warren-exec", "warren-link-tcp", "warren-link-ssh", "warren-tailscale", "warren-update"} {
+	for _, name := range []string{"warren", "warren-exec", "warren-link-tcp", "warren-link-ssh", "warren-link-wireguard-netstack", "warren-tailscale", "warren-update"} {
 		if err := os.WriteFile(filepath.Join(bins, name), []byte("fake "+name), 0o700); err != nil {
 			t.Fatal(err)
 		}

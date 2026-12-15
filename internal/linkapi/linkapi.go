@@ -4,7 +4,6 @@
 package linkapi
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -17,10 +16,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
-	"github.com/warren-mesh/warren-mesh/internal/handover"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
-	"github.com/warren-mesh/warren-mesh/sdk/link"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/handover"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/httpx"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/own"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link"
 )
 
 // Limits and timings.
@@ -29,7 +30,7 @@ const (
 	MaxRoutes       = 1024
 	DialTimeout     = 30 * time.Second
 	// HandoverTimeout is how long a plugin has to answer the ask for the
-	// socket of a channel (see internal/handover).
+	// socket of a channel (see sdk/go/lib/handover).
 	HandoverTimeout = 10 * time.Second
 )
 
@@ -77,9 +78,14 @@ type Handlers struct {
 	// with nil when the link goes down.
 	Routes func(routes []Route)
 	// Incoming is called with a channel someone else opened to this machine.
-	// The handler owns the connection and calls done when the channel is
-	// past Warren's handshake (it counts against MaxUnproven until then).
-	Incoming func(c net.Conn, address string, done func())
+	// The handler owns the connection (c is the handle to close, or to keep
+	// with Keep) and calls done when the channel is past Warren's handshake
+	// (it counts against MaxUnproven until then).
+	Incoming func(c *own.Conn, address string, done func())
+	// Wrap, when set, wraps the handler of every request the server
+	// answers, which is what calls Routes and Incoming: the owner counts
+	// the requests it must wait for before it closes what they use.
+	Wrap func(http.Handler) http.Handler
 }
 
 // ErrNoLink means the link is down: no routes request is held open.
@@ -110,7 +116,7 @@ type Server struct {
 	held   int // routes requests held open; the link is up while > 0
 	self   Self
 	routes []Route
-	chans  map[net.Conn]struct{}
+	chans  map[*own.Conn]struct{}
 }
 
 // DialError is a failure the plugin reported for a dial.
@@ -123,7 +129,7 @@ func (e *DialError) Error() string { return "linkapi: dial " + e.Code + ": " + e
 // New makes the server for component; dialSock is the plugin's dial.sock.
 // The optional sections are the Link's config and then its shared section.
 func New(component, dialSock string, h Handlers, sections ...json.RawMessage) *Server {
-	s := &Server{component: component, dialSock: dialSock, h: h, chans: map[net.Conn]struct{}{},
+	s := &Server{component: component, dialSock: dialSock, h: h, chans: map[*own.Conn]struct{}{},
 		addrs: map[string]*addrSlots{}, addrWait: UnprovenWait, handoverWait: HandoverTimeout}
 	if len(sections) > 0 {
 		s.config = slices.Clone(sections[0])
@@ -234,9 +240,11 @@ func checkPlace(what string, r Route, needAddress bool) error {
 
 // Serve answers on ln until it is closed or ctx ends.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
-	srv := &http.Server{Handler: s.mux(), ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
-	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
-	defer stop()
+	var h http.Handler = s.mux()
+	if s.h.Wrap != nil {
+		h = s.h.Wrap(h)
+	}
+	srv := &http.Server{Handler: h}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -245,11 +253,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 	s.srv = srv
 	s.mu.Unlock()
-	err := srv.Serve(ln)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
+	return httpx.Serve(ctx, srv, ln)
 }
 
 // mux is the routes of link.sock.
@@ -296,16 +300,14 @@ func (s *Server) release() {
 	}
 	s.self, s.routes = Self{}, nil
 	chans := s.chans
-	s.chans = map[net.Conn]struct{}{}
+	s.chans = map[*own.Conn]struct{}{}
 	s.mu.Unlock()
-	// Each channel closes on its own: a socket a plugin handed over shares
-	// its file description with the plugin, which can make it blocking, and
-	// closing a blocking socket waits for a read that never ends. The
-	// shutdown in trackedConn.Close wakes such a read on the platforms
-	// Warren runs on; closing outside s.order is defence in depth, so one
-	// channel can never keep the link from coming back.
+	// The owners close: Interrupt wakes whatever reads or writes a channel
+	// (also a socket a plugin handed over and made blocking, which shuts
+	// down) and never blocks, so no channel can keep the link from coming
+	// back.
 	for c := range chans {
-		go func() { _ = c.Close() }()
+		c.Interrupt()
 	}
 	s.deliverLocked()
 }
@@ -329,63 +331,67 @@ func (s *Server) incoming(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	address := r.Header.Get("X-Warren-Link-Address")
-	releaseAddress, ok := s.takeAddress(r.Context(), link.AddressGroup(address))
-	if !ok {
-		upgrade.WriteError(w, http.StatusTooManyRequests, "busy", "too many channels in handshake from this address")
+	slots, refusal := s.takeSlots(r.Context(), link.AddressGroup(address))
+	if refusal != "" {
+		upgrade.WriteError(w, http.StatusTooManyRequests, "busy", refusal)
 		return
 	}
-	for {
-		n := s.unproven.Load()
-		if n >= MaxUnproven {
-			releaseAddress()
-			upgrade.WriteError(w, http.StatusTooManyRequests, "busy", "too many channels in handshake")
-			return
-		}
-		if s.unproven.CompareAndSwap(n, n+1) {
-			break
-		}
-	}
-	var once sync.Once
-	done := func() {
-		once.Do(func() {
-			s.unproven.Add(-1)
-			releaseAddress()
-		})
-	}
+	defer slots.Drop()
 	// The plugin may offer the connection itself with the request. Warren
 	// confirms in its answer only if nothing it read is left past the
 	// request and the connection is a unix one; the socket then comes in the
-	// exchange of internal/handover, and nothing else on it is read for
+	// exchange of sdk/go/lib/handover, and nothing else on it is read for
 	// descriptors.
 	offered := r.Header.Get(handover.Header) == handover.Value
 	handing := false
-	c, err := upgrade.AcceptWith(w, r, "warren-channel", func(c net.Conn, br *bufio.Reader) http.Header {
-		if _, unix := handover.Unix(c); offered && unix && br.Buffered() == 0 {
+	uc, err := upgrade.Accept(w, r, "warren-channel", func(c *own.Conn) http.Header {
+		if _, unix := handover.Unix(c); offered && unix && c.Buffered() == 0 {
 			handing = true
 			return http.Header{handover.Header: {handover.Value}}
 		}
 		return nil
 	})
 	if err != nil {
-		done()
 		return
 	}
+	defer uc.CloseUnlessKept()
+	channel := uc // the channel is the connection the request came on, or the socket that replaces it
 	if handing {
-		nc, err := s.receive(c)
-		_ = c.Close()
+		sock, err := s.receive(r.Context(), uc)
 		if err != nil {
-			done()
 			return
 		}
-		c = nc
+		defer sock.CloseUnlessKept()
+		channel = sock
 	}
-	tc := s.track(c)
 	if s.h.Incoming == nil {
-		done()
-		_ = tc.Close()
 		return
 	}
-	s.h.Incoming(tc, address, done)
+	s.h.Incoming(s.track(channel.Keep()), address, slots.Move())
+}
+
+// takeSlots takes what a channel in handshake holds: one of its address's
+// slots and one of the link's MaxUnproven. The lease releases both. If there
+// is no room it returns no lease and the reason.
+func (s *Server) takeSlots(ctx context.Context, group string) (*own.Lease, string) {
+	releaseAddress, ok := s.takeAddress(ctx, group)
+	if !ok {
+		return nil, "too many channels in handshake from this address"
+	}
+	for {
+		n := s.unproven.Load()
+		if n >= MaxUnproven {
+			releaseAddress()
+			return nil, "too many channels in handshake"
+		}
+		if s.unproven.CompareAndSwap(n, n+1) {
+			break
+		}
+	}
+	return own.Hold(func() {
+		s.unproven.Add(-1)
+		releaseAddress()
+	}), ""
 }
 
 // addrSlots are the unproven channels of one address group: sem holds one
@@ -442,43 +448,31 @@ func (s *Server) takeAddress(ctx context.Context, group string) (func(), bool) {
 	return nil, false
 }
 
-// track registers c so it is closed when the link goes down.
-func (s *Server) track(c net.Conn) net.Conn {
-	tc := &trackedConn{Conn: c}
-	tc.untrack = func() {
-		s.mu.Lock()
-		delete(s.chans, tc)
-		s.mu.Unlock()
-	}
+// track registers c so it is interrupted when the link goes down, and
+// returns it. A channel opened while the link is down is interrupted at once.
+func (s *Server) track(c *own.Conn) *own.Conn {
 	s.mu.Lock()
 	up := s.held > 0
 	if up {
-		s.chans[tc] = struct{}{}
+		s.chans[c] = struct{}{}
 	}
 	s.mu.Unlock()
 	if !up {
-		_ = c.Close()
+		c.Interrupt()
+		return c
 	}
-	return tc
+	c.OnClose(func() {
+		s.mu.Lock()
+		delete(s.chans, c)
+		s.mu.Unlock()
+	})
+	return c
 }
-
-type trackedConn struct {
-	net.Conn
-	untrack func()
-	once    sync.Once
-}
-
-func (t *trackedConn) Close() error {
-	t.once.Do(t.untrack)
-	handover.Shutdown(t.Conn)
-	return t.Conn.Close()
-}
-
-func (t *trackedConn) CloseWrite() error { return upgrade.CloseWrite(t.Conn) }
 
 // Dial asks the plugin for a channel to address: it connects to dial.sock,
-// sends CONNECT and waits for 200, at most DialTimeout.
-func (s *Server) Dial(ctx context.Context, address string) (net.Conn, error) {
+// sends CONNECT and waits for 200, at most DialTimeout. The channel is the
+// caller's to close.
+func (s *Server) Dial(ctx context.Context, address string) (*own.Conn, error) {
 	if err := CheckAddress(address); err != nil {
 		return nil, &DialError{Code: "not-sent", Detail: err.Error()}
 	}
@@ -487,80 +481,79 @@ func (s *Server) Dial(ctx context.Context, address string) (net.Conn, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, DialTimeout)
 	defer cancel()
-	c, err := fsutil.DialUnix(ctx, nil, s.dialSock)
+	raw, err := fsutil.DialUnix(ctx, nil, s.dialSock)
 	if err != nil {
 		return nil, s.dialFailure(ctx, err)
 	}
-	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-	_ = c.SetDeadline(time.Now().Add(DialTimeout))
-	fail := func(err error) (net.Conn, error) {
-		stop()
-		_ = c.Close()
-		return nil, s.dialFailure(ctx, err)
-	}
-	// Ask for the connection itself (see internal/handover); a plugin that
-	// cannot hand it over answers as before and copies the bytes.
-	if _, err := fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s: %s\r\n\r\n", address, address, handover.Header, handover.Value); err != nil {
-		return fail(err)
-	}
-	resp, br, err := upgrade.ReadResponse(c, &http.Request{Method: "CONNECT"})
-	if err != nil {
-		return fail(err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		defer resp.Body.Close()
-		e := upgrade.ReadError(resp).(*upgrade.Error)
-		return fail(&DialError{Code: e.Code, Detail: e.Detail})
-	}
-	if resp.Header.Get(handover.Header) == handover.Value {
-		// The plugin writes nothing more until it is asked, so nothing may
-		// be buffered; once asked there is no way back to plain HTTP, so any
-		// refusal from here ends the channel.
-		var nc net.Conn
-		if br.Buffered() > 0 {
-			err = errors.New("bytes followed the answer that hands over the connection")
-		} else {
-			nc, err = s.receive(c)
+	uc := own.Wrap(raw)
+	defer uc.CloseUnlessKept()
+	handed := false
+	err = uc.Step(ctx, DialTimeout, func() error {
+		// Ask for the connection itself (see sdk/go/lib/handover); a plugin
+		// that cannot hand it over answers as before and copies the bytes.
+		if _, err := fmt.Fprintf(uc, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s: %s\r\n\r\n", address, address, handover.Header, handover.Value); err != nil {
+			return err
 		}
+		resp, br, err := upgrade.ReadResponse(uc, &http.Request{Method: "CONNECT"})
 		if err != nil {
-			return fail(err)
+			return err
 		}
-		if !stop() {
-			_ = nc.Close()
-			_ = c.Close()
-			return nil, s.dialFailure(ctx, ctx.Err())
+		if resp.StatusCode != http.StatusOK {
+			defer resp.Body.Close()
+			e := upgrade.ReadError(resp).(*upgrade.Error)
+			return &DialError{Code: e.Code, Detail: e.Detail}
 		}
-		_ = c.Close()
-		return s.track(nc), nil
+		if resp.Header.Get(handover.Header) == handover.Value {
+			// The plugin writes nothing more until it is asked, so nothing
+			// may be buffered; once asked there is no way back to plain
+			// HTTP, so any refusal from here ends the channel.
+			if br.Buffered() > 0 {
+				return errors.New("bytes followed the answer that hands over the connection")
+			}
+			handed = true
+			return nil
+		}
+		uc.Unread(br)
+		return nil
+	})
+	if err != nil {
+		return nil, s.dialFailure(ctx, err)
 	}
-	if !stop() {
-		_ = c.Close()
-		return nil, s.dialFailure(ctx, ctx.Err())
+	if !handed {
+		return s.track(uc.Keep()), nil
 	}
-	_ = c.SetDeadline(time.Time{})
-	return s.track(upgrade.Wrap(c, br)), nil
+	sock, err := s.receive(ctx, uc)
+	if err != nil {
+		return nil, s.dialFailure(ctx, err)
+	}
+	defer sock.CloseUnlessKept()
+	return s.track(sock.Keep()), nil
 }
 
-// receive runs the exchange of internal/handover on uc, whose HTTP message
-// is read: it asks, takes the socket, acknowledges. It leaves uc open. A
-// plugin has handoverWait to answer. It does not watch a context: Dial closes
-// uc when its caller gives up, and an incoming channel's wait is bounded by
-// handoverWait alone.
-func (s *Server) receive(uc net.Conn) (net.Conn, error) {
-	deadline := time.Now().Add(s.handoverWait)
-	_ = uc.SetWriteDeadline(deadline)
-	if err := handover.WriteAsk(uc); err != nil {
-		return nil, err
-	}
-	nc, err := handover.Receive(uc, deadline)
+// receive runs the exchange of sdk/go/lib/handover on uc, whose HTTP message
+// is read: it asks, takes the socket, acknowledges, in one Step of at most
+// handoverWait, which ctx also ends. It leaves uc open for its owner to
+// close. The socket it returns is owned by the caller.
+func (s *Server) receive(ctx context.Context, uc *own.Conn) (*own.Conn, error) {
+	var nc net.Conn
+	err := uc.Step(ctx, s.handoverWait, func() error {
+		deadline := time.Now().Add(s.handoverWait)
+		if err := handover.WriteAsk(uc); err != nil {
+			return err
+		}
+		var err error
+		if nc, err = handover.Receive(uc, deadline); err != nil {
+			return err
+		}
+		return handover.WriteAck(uc)
+	})
 	if err != nil {
+		if nc != nil {
+			_ = nc.Close()
+		}
 		return nil, err
 	}
-	if err := handover.WriteAck(uc); err != nil {
-		_ = nc.Close()
-		return nil, err
-	}
-	return nc, nil
+	return own.Wrap(nc), nil
 }
 
 // dialFailure maps err to what the caller sees: the context's error if it

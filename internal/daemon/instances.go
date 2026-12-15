@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
-	"github.com/warren-mesh/warren-mesh/internal/grammar"
-	"github.com/warren-mesh/warren-mesh/internal/platform"
 	"github.com/warren-mesh/warren-mesh/internal/svc"
-	"github.com/warren-mesh/warren-mesh/sdk/supervisor"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/grammar"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/platform"
+	"github.com/warren-mesh/warren-mesh/sdk/go/supervisor"
 )
 
 func (d *Daemon) registerInstance(req supervisor.InstanceRequest, mode string) (bool, error) {
@@ -91,6 +91,7 @@ func (d *Daemon) instanceStatus(report []supervisor.Status) {
 	defer d.instanceMu.Unlock()
 	seen := map[string]map[string]bool{}
 	live := map[string]map[string]bool{}
+	sweepState := !d.stateSwept
 	for _, st := range report {
 		if live[st.ID] == nil {
 			live[st.ID] = map[string]bool{}
@@ -100,6 +101,7 @@ func (d *Daemon) instanceStatus(report []supervisor.Status) {
 		}
 		if st.State == supervisor.StateEnded {
 			d.endInstance(st.ID, st.Instance, st.Launch)
+			sweepState = true
 			continue
 		}
 		live[st.ID][st.Instance] = true
@@ -119,6 +121,12 @@ func (d *Daemon) instanceStatus(report []supervisor.Status) {
 	if !d.instancesSwept && d.programsKnown() {
 		d.instancesSwept = true
 		d.sweepInstances(seen)
+	}
+	if sweepState {
+		// At the first report after a start, and whenever an instance ended:
+		// a retired state directory may have lost its last holder.
+		d.stateSwept = true
+		d.sweepStateDirs()
 	}
 	d.statusChanged()
 }

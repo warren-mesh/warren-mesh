@@ -20,38 +20,63 @@ curl -fsSL https://warren-mesh.github.io/warren-mesh/install.sh | sh -s -- --nod
 
 The [script](../site/install.sh) puts `warren` in `~/.local/bin`, checks it against the
 release's `checksums.txt` (and, when `cosign` is installed, that the checksums were signed by
-this repository's release workflow), then runs `warren install` with the arguments after `--`.
+this repository's release workflow), then runs `warren node install` with the arguments after `--`.
 Make sure `~/.local/bin` is on your `PATH`, then:
 
 ```sh
 warren status
 ```
 
-To download by hand instead, take `warren-linux-amd64` or `warren-linux-arm64` from the release,
-put it on your `PATH` as `warren`, and run `warren install --node laptop`.
+```
+NODE:        laptop
+MESH:        jmvrog2qyvqdjlkr2y2pk2dobzvvxdmf
+STATE:       active
+MEMBERS:     1
+GENERATION:  9
+SUPERVISOR:  systemd
 
-A release of Warren trusts the release keys built into it. `warren install`
+LINKS
+NAME   PROGRAM           UP    ADDRESS
+tcp    warren-link-tcp   yes   192.168.1.20:7779
+ssh    warren-link-ssh   yes   <none>
+
+PROGRAMS
+NAME     STATE     AGE
+update   running   12s
+```
+
+To download by hand instead, take `warren-linux-amd64` or `warren-linux-arm64` from the release,
+put it on your `PATH` as `warren`, and run `warren node install --node laptop`.
+
+A release of Warren trusts the release keys built into it. `warren node install`
 fetches the signed preset for your platform (a signed list of the binaries a
 node runs and how to start them) and the programs it names from the same
 release, and checks them against those keys. Warren now runs under a systemd
 user unit and starts when you log in. It started a TCP link on port 7779, an
-SSH link and the update program. `warren status` prints JSON with the node,
-its peers and its programs. Run `warren --help` to list the commands.
+SSH link and the update program. `warren status` prints the node, its links,
+its peers and its programs as text; `-o wide` adds columns and `-o json` prints
+the control API's answer for scripts. Run `warren --help` to list the commands.
 
 ## 2. Add the server
 
-Add the server with `warren burrow`. The new node joins the mesh over the TCP
+Add the server with `warren node burrow`. The new node joins the mesh over the TCP
 link:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/burrow-dark.svg">
-  <img alt="warren burrow: laptop asks the server's platform over SSH, uploads the binaries, signed preset and a one-time invite and runs the installer. The server's warren joins with the invite over the TCP link, and laptop checks its key." src="images/burrow-light.svg">
+  <img alt="warren node burrow: laptop asks the server's platform over SSH, uploads the binaries, signed preset and a one-time invite and runs the installer. The server's warren joins with the invite over the TCP link, and laptop checks its key." src="images/burrow-light.svg">
 </picture>
 
 ```sh
 ssh user@server loginctl enable-linger   # accept the host key; keep Warren running after logout
-warren burrow user@server --node server
+warren node burrow user@server --node server
 warren members
+```
+
+```
+NAME     KEY                                                   ACTIVE   LEFT
+laptop   ed25519:zjDWVm0-zGKwbioRMbSobj04vN8DUMsq1vyj6LiQZyM   yes      no
+server   ed25519:Qm9iJ1xYtq8cH5oV3k2pEw7nL0aFdRzS4uGyT6bXvMI   yes      no
 ```
 
 The first SSH line accepts the server's host key and runs
@@ -111,8 +136,8 @@ each other the same way, through their own `to/` sockets or the service API
 
 ## Joining without SSH
 
-To join a machine without SSH, run `warren invite --node pi --out pi.invite`
+To join a machine without SSH, run `warren mesh invite --node pi --out pi.invite`
 on a member, download `warren` on the new machine as above, copy the file
-over and run `warren install --join-file pi.invite` there. The
+over and run `warren node install --join-file pi.invite` there. The
 [install guide](install.md) covers both ways, presets, trust and several
 meshes on one machine.

@@ -17,8 +17,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/h2c"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/h2c"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/httpx"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/own"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
 )
 
 // verdictTimeout: a check unanswered after this is reported as a reject with
@@ -142,13 +144,7 @@ func (h *Hub) ServeConfigured(ctx context.Context, component string, ln net.List
 }
 
 func serveMux(ctx context.Context, ln net.Listener, h http.Handler) error {
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
-	stop := context.AfterFunc(ctx, func() { srv.Close() })
-	defer stop()
-	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return httpx.Serve(ctx, &http.Server{Handler: h}, ln)
 }
 
 // sockMux is the routes of the admission socket: the handshake, which turns
@@ -182,7 +178,7 @@ func (h *Hub) sockMuxConfigured(ctx context.Context, component string, timeout t
 		hdr.Set("X-Warren-Node", h.Node)
 		hdr.Set("X-Warren-Node-Key", h.NodeKey)
 		h.mu.Unlock()
-		c, err := upgrade.Accept(w, r, "h2c-warren", hdr)
+		c, err := upgrade.Accept(w, r, "h2c-warren", func(*own.Conn) http.Header { return hdr })
 		if err != nil {
 			return
 		}

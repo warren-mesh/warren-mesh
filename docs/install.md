@@ -2,7 +2,7 @@
 
 ## Presets and trust
 
-`warren install` selects a release preset for the machine's platform.
+`warren node install` selects a release preset for the machine's platform.
 `--preset` accepts a release preset name, a locally built YAML file, or an
 HTTPS URL. Each preset has a detached `.minisig` signature. When selecting
 a release preset by name, the signature must cover the requested name and
@@ -18,9 +18,9 @@ running version. The manifest must cover the target platform. Set
 | `windows-exec` | Windows amd64, arm64 | `warren-exec` |
 | `minimal` | All six | `warren-exec` |
 
-The four regular presets start the TCP and SSH links and update plugin.
-They include the Tailscale link and admission plugin, disabled until it is
-configured and started. The minimal preset contains the core and a
+The four regular presets start the TCP, SSH and WireGuard links and the update
+plugin. They include the Tailscale link and admission plugin, disabled until
+it is configured and started. The minimal preset contains the core and a
 supervisor. Build and sign a preset from binaries for one target with
 `warren preset build --name NAME --platform OS/ARCH --artifacts DIR --key FILE`.
 To customize the generated defaults, edit the YAML and sign it again with
@@ -38,7 +38,7 @@ URLs in the signed manifest. A supplied artifact must match its signed
 digest. `warren preset verify` checks a preset file and its signature
 without installing it.
 
-`warren install --bundle FILE` accepts a format 1 archive with an adjacent
+`warren node install --bundle FILE` accepts a format 1 archive with an adjacent
 detached signature covering the entire archive. Each release has one per
 platform, `warren-<version>-<os>-<arch>.tar.gz`: the platform's default
 preset as its `warren.yaml` and the binaries it names at the archive root,
@@ -63,7 +63,7 @@ anything.
 
 Without join flags, install initializes a mesh. To join, use
 `--join-file FILE` (or `-` for standard input) with an invite from
-`warren invite --out FILE`. Without `--link`, the invite goes through the
+`warren mesh invite --out FILE`. Without `--link`, the invite goes through the
 only link that is up and advertises an address. A node with several such
 links (TCP and Tailscale, say) is refused with the links named, and you
 pick one with `--link`. To use admission plugins, use
@@ -80,7 +80,7 @@ management by default.
 specified key. Manage the policy after installation with `warren apply`.
 
 `--supervisor` selects a shipped artifact name or a binary implementing the
-supervisor API. On an existing mesh, invoke `warren install
+supervisor API. On an existing mesh, invoke `warren node install
 --supervisor PATH` to switch it independently of the preset. A bare name is
 looked up in `PATH`, but only through absolute entries: one found through
 `.`, an empty entry or another relative entry is refused, so give its path.
@@ -110,8 +110,8 @@ names the path and what is wrong with it.
   `/tmp/warren-<uid>`, `~/.warren/run` on macOS) are made that way. On
   Windows only symbolic links are checked.
 - **Another user.** Whatever calls the supervisor's sockets (Warren, and
-  the `warren` commands that talk to the supervisor directly: `install`,
-  `logs` without `--node`, `db rollback`) refuses a socket served by a
+  the `warren` commands that talk to the supervisor directly: `node install`,
+  `logs` without `--node`, `node db rollback`) refuses a socket served by a
   process of another uid, and the runtime and lib checks above refuse
   directories of another uid. So `sudo warren logs` pointed at your own
   node (with `sudo -E`, or `--state-dir` and `--runtime-dir`) fails, for
@@ -146,14 +146,16 @@ the generic `--link-shared <link>=<file>` and `--link-config <link>=<file>`
 that section of the preset's Link of that name:
 
     echo 'port: 7781' > tcp.yaml
-    warren install --mesh work --node laptop --link-shared tcp=tcp.yaml --preset ...
+    warren node install --mesh work --node laptop --link-shared tcp=tcp.yaml --preset ...
 
 The first-party links read these keys, with these defaults when absent. In
 `shared`: the TCP link `port` (7779; `--advertise` must name the same port or
 only a host), the Tailscale link `port` (7778, used to listen and to dial
 peers) and `tag` (`tag:warren`), and the SSH link `warrenPort` (7780). In
 `config`: the SSH link's `port`, `self`, `routes`, `listen`, `identityFile` and
-`knownHosts` (see below). A key is read from one section only. The plugin's own
+`knownHosts` (see below), and the WireGuard link's `listenPort` (UDP, 7782;
+see [WireGuard link](#wireguard-link)), which is this node's own and so is
+not copied by burrow. A key is read from one section only. The plugin's own
 flags remain the fallback for a plugin run by hand. A file for a Link the preset
 does not have is refused, and both kinds of override are recorded in
 `install.json` so a retry must repeat them; a retry that differs is refused with
@@ -166,8 +168,8 @@ releases its port late), then exits with `cannot listen on <address>: ... in
 use` in `warren logs <program>`, and the program shows restarts and a last
 exit in `warren status`, with its link down. Link is a node-scoped object: each
 node commits its own from its own install, and a join does not carry the
-sponsor's sections. So a plain `install --join-file` must be given the same
-`--link-shared` as the mesh (a preset can carry it as well). `warren burrow`
+sponsor's sections. So a plain `node install --join-file` must be given the same
+`--link-shared` as the mesh (a preset can carry it as well). `warren node burrow`
 does it for you: it reads the sponsor's own Links and, for each one the
 target's preset also has, installs the target with the sponsor's `shared`
 section (`{}` when it has none) as `--link-shared`. It never copies `config`,
@@ -176,6 +178,30 @@ Links with its sponsor's Link of the same name (an absent, null or empty
 section are equal); if they differ it logs a warning and `warren status` shows
 a `note` on that link. `config` is not compared.
 
+`warren node burrow` takes `--link-config <link>=<file>` (repeatable) as install
+does: the file replaces that section of the target's Link of that name, and
+burrow sends it to the target with the preset. It refuses a Link the target's
+preset does not have, and still takes no `--link-shared`. The WireGuard link
+needs this on a host that already runs another mesh: its `listenPort` is
+`config`, not `shared`, so burrow does not copy it, and the default 7782 is
+taken by the first mesh's plugin. Give the second mesh its own port when you
+burrow:
+
+    echo 'listenPort: 7783' > wg.yaml
+    warren node burrow user@host --mesh work --link-config wireguard-netstack=wg.yaml
+
+Warren does not look at other meshes' state to find a clash, because meshes
+are isolated from each other; choosing distinct ports is up to you. A burrow
+that was done without it leaves the new node's plugin on 7782. It retries
+the port for ten seconds, logging `UDP port busy, retrying`, then exits with
+`cannot listen on UDP 7782: in use` and the supervisor restarts it, again and
+again: `warren status` shows its restarts and last exit with the link down,
+and `warren logs wireguard-netstack` shows the message. Worse, it keeps
+racing the first mesh's plugin for the port, so after that plugin restarts
+either mesh may end up holding 7782. Fix it by applying the Link with the
+node's own `config` (for example a `warren apply -f` of the Link with
+`config: {listenPort: 7783}`, on that node or remotely) as soon as you see it.
+
 The binary store is shared by every mesh on the host and finds each mesh's
 state through its refs file. If a mesh's state directory is on a drive that stays
 unmounted for more than 7 days while that mesh is stopped, its binaries can be
@@ -183,7 +209,7 @@ collected; the mesh then refetches them or needs a reinstall (see
 [updates](updates.md)).
 
 The runtime directory must fit the socket path limit with the mesh name in
-it: `install` and `run` check it before anything is written and say how long
+it: `node install` and `node run` check it before anything is written and say how long
 a mesh name can be here. The longest socket path under a mesh adds 70 bytes to
 `<runtime base>/<mesh>`, so the base length plus the mesh name length is at
 most 36 on Linux (limit 107) and 32 on darwin and Windows (limit 103); with
@@ -195,7 +221,7 @@ name that has no state here is named in the error as well.
 
 ## Uninstall
 
-`warren uninstall --mesh NAME [--force] [--no-backup]` (the mesh must be named
+`warren node uninstall --mesh NAME [--force] [--no-backup]` (the mesh must be named
 with `--mesh` or `WARREN_MESH`; a sole mesh is not picked for you) is the inverse of
 `install` for one mesh. It undoes what install recorded, through whoever owns
 each part:
@@ -215,12 +241,12 @@ each part:
 
 It refuses while this node is an active member of a mesh with other members:
 they would keep a dead member, and go on trying to reach it. Run
-`warren leave` first (the node can be uninstalled once a peer acknowledged
+`warren mesh leave` first (the node can be uninstalled once a peer acknowledged
 the departure), or pass `--force` to uninstall anyway. A node that does not
 answer within a few seconds cannot say whether it is still a member, so it is
 refused too while it holds a key, unless forced. A mesh the node is alone in
 needs no `--force`. It also refuses while a supervisor switch is open
-(`supervisor-switch.json`; finish it with `warren install --supervisor`
+(`supervisor-switch.json`; finish it with `warren node install --supervisor`
 first, since the other backend's boot entry would be left behind), and, after
 the supervisor has stopped the programs, while Warren still holds the store
 lock (it is still running).
@@ -249,7 +275,7 @@ the mesh was installed with (a different `WARREN_STATE_DIR` or
 `XDG_STATE_HOME`), it finds no state, removes at most its own retry record and
 touches nothing else. An install made before IDs has none: it is uninstalled
 only on an exact state path match (its refs file's state line), and gets an ID
-the next time `warren install` runs on it. A mesh with no seed gets no
+the next time `warren node install` runs on it. A mesh with no seed gets no
 supervisor call, and its runtime directory stays. The plan also checks the
 seed's supervisor binary (present, and the hash the seed records): if it
 cannot be run, uninstall refuses and names the boot entry to remove by hand,
@@ -264,7 +290,7 @@ does not refuse: it skips the refs and binaries with a note, and removes the
 rest. Refusing would make this install impossible to remove for as long as the
 other one exists. The other install's refs keep its binaries.
 
-`warren uninstall --dry-run` prints the plan (what it would stop, archive and
+`warren node uninstall --dry-run` prints the plan (what it would stop, archive and
 remove) and changes nothing.
 
 Unless `--no-backup` is given, the state directory is archived before anything
@@ -282,7 +308,7 @@ the refusal check passed and where the archive went, so running it again
 finishes the job without archiving a second time. The check is asked again on
 a retry only if the node answers. The record is bound to the install ID: one
 left by an earlier install of the same mesh name is ignored, and every
-`warren install` that is not `--print` voids it. The state directory is removed by
+`warren node install` that is not `--print` voids it. The state directory is removed by
 renaming it, under the install lock, to a hidden `.<mesh>.removing-<random>`
 tombstone in the same directory and deleting that, so a concurrent install
 starts clean (on Windows the locks are closed first, since a directory with
@@ -297,7 +323,7 @@ platform's own tool.
 
 ## Burrow
 
-`warren burrow TARGET` (also `warren add-node`) takes `--preset`,
+`warren node burrow TARGET` takes `--preset`,
 `--artifacts`, `--trust-key` and `--sha256` as install does. It uses the only
 connected link that advertises
 bootstrap. With several, select one by name with `--via LINK`. To run
@@ -305,8 +331,8 @@ a separate bootstrap plugin for this invocation, use
 `--via /absolute/path/to/plugin`; such a temporary plugin runs with no Link
 config unless `--via-config FILE` (JSON or YAML, absolute `--via` only) gives
 it the `config` it needs, such as an identity file; its `shared` is empty.
-Burrow takes no `--link-config` or `--link-shared`, it copies the sponsor's own
-Links' `shared` sections to the target, see above. A sponsor link with a reachable
+Burrow takes no `--link-shared`, it copies the sponsor's own Links' `shared`
+sections to the target; `--link-config` sets the target's own values, see above. A sponsor link with a reachable
 advertised address is needed for the installed node's membership connection.
 Select it with `--link LINK` when several links can advertise the sponsor.
 
@@ -363,14 +389,14 @@ by itself. If its key is offline, burrow says so; if it is not an active
 member (it left, was revoked, or the host was wiped and has a new key),
 burrow refuses and names the state.
 
-`warren burrow TARGET --restart` is the only way to issue a new invitation to
+`warren node burrow TARGET --restart` is the only way to issue a new invitation to
 a host that was already burrowed. It releases the old invitation and starts a
 fresh attempt. A target that is already installed does not join again and
 does not redeem the new invitation: its proof for the run decides, so a key
 that is merely up in the mesh never completes an attempt by itself, and a
 target name that now points at another machine records that machine's key.
 A host that is installed for another mesh, or must get a different key, has
-to be uninstalled first (`warren uninstall`, see
+to be uninstalled first (`warren node uninstall`, see
 [Uninstall](#uninstall)): the installer does not replace an existing install.
 
 The target's output is shown prefixed with `target:`, with the invitation
@@ -381,7 +407,8 @@ names a key, which must then hold an authenticated peer session.
 Delivering the invitation to a Windows target (through PowerShell) is not
 tested in CI; reports are welcome.
 
-`warren status --node NAME` and `warren logs [PROGRAM] --node NAME` use the
+`warren status --node NAME` (it takes `-o json` like `warren status`) and
+`warren logs [PROGRAM] --node NAME` use the
 member's peer session. The target's committed policy authorizes each call.
 A policy can grant `status` and `logs` independently. `logs -f` stops
 when the grant is withdrawn.
@@ -414,7 +441,7 @@ The plugin listens on the machine's tailnet IPv4 address only. Its routes are
 the online peers that carry the tag, and a connection from a machine without
 the tag is dropped. Admission also compares names: a node's name must equal
 its tailnet machine name (the first label of its MagicDNS name, `laptop` for
-`laptop.tail1234.ts.net`), so `--node` on `install`, `invite` or `burrow` must
+`laptop.tail1234.ts.net`), so `--node` on `node install`, `mesh invite` or `node burrow` must
 be that name, or left out on a join, which then takes the machine name. See
 [admission-api.md](admission-api.md#the-tailscale-plugin) and
 [link-api.md](link-api.md#plugins-that-ship) for the rules.
@@ -434,7 +461,7 @@ To join a new machine over Tailscale without an invite, the machine must
 already be on the tailnet with the tag, and a member of the mesh must have the
 plugin running. Then run on the new machine:
 
-    warren install --join ts:100.64.0.11:7778 --preset ...
+    warren node install --join ts:100.64.0.11:7778 --preset ...
 
 `ts` is the Link's name. The address is the sponsor's tailnet IPv4 address and
 the plugin's port (the sponsor's `tailscale status` shows the address). A
@@ -454,7 +481,7 @@ dials that port. Set them in the Link's `shared` section, on every member.
 For a new machine, pass them at install:
 
     printf 'tag: tag:ops\nport: 7790\n' > ts.yaml
-    warren install --link-shared ts=ts.yaml --join ts:100.64.0.11:7790 ...
+    warren node install --link-shared ts=ts.yaml --join ts:100.64.0.11:7790 ...
 
 For a member that is already running, change its Link and apply it (the link
 restarts when its sections change). Do this on every member, with `--node X`
@@ -467,10 +494,86 @@ to do it remotely:
 Change the tag in the tailnet policy and on the machines too. Without a
 `shared` section the plugin uses `tag:warren` and port 7778.
 
+## WireGuard link
+
+The regular presets install a WireGuard link (Link `wireguard-netstack`,
+program `wireguard-netstack`, running `warren-link-wireguard-netstack`) next
+to the TCP and SSH links, and `warren node add warren-link-wireguard-netstack`
+applies the same objects. It carries Warren's channels in WireGuard over UDP,
+inside the plugin's own userspace network stack, so it needs no privileges, no
+tunnel device and no kernel module. The plugin starts by itself and does
+nothing until the node is a member of a mesh; see
+[link-api.md](link-api.md#plugins-that-ship) for what it advertises and reads.
+
+The plugin cannot be used to join, because a joiner's WireGuard key is in no
+member's peer set until it is a member. Burrowing and joining go over the SSH
+or TCP link as before, and the WireGuard routes come up by themselves as
+soon as both sides have published their adverts, usually within seconds.
+The first handshake of two nodes that publish at nearly the same moment can
+take up to 5 s longer.
+
+**Port and firewall.** The plugin listens on UDP port 7782 on every
+interface (`listenPort` in the Link's `config`; 0 takes an ephemeral port, at
+the cost of a changed advert after every restart). Peers send to it, so on a
+host with a firewall allow UDP 7782 in. A home network behind a router needs
+nothing for outgoing handshakes. Two nodes that can reach neither each other
+(both behind NAT, no forwarded port) cannot have a session over this link:
+Warren relays objects through other members, never sessions or streams, so
+their objects still sync through the others but they talk over another link. `listenPort` is
+per node and per mesh: a second mesh on one host needs its own, for example
+
+    echo 'listenPort: 7783' > wg.yaml
+    warren node install --mesh work --link-config wireguard-netstack=wg.yaml --preset ...
+
+and `warren node burrow` takes the same `--link-config`
+(see above). A port that is taken is retried for ten seconds, after which the
+plugin exits with an error naming the port, and the supervisor restarts it:
+`warren status` shows it restarting and the log says why. On macOS the
+application firewall and on Windows the Defender firewall may ask, the first
+time each version of the plugin runs, whether to allow incoming connections
+for an unsigned program (binaries run from a content-addressed path, so an
+update is a new program to the firewall and the prompt can come back): allow
+it, or the link cannot receive and stays down. Other `config` keys: `endpoints` (names or
+addresses to advertise first, for a host behind NAT with a forwarded port or
+a DNS name), `autoEndpoints`, `keepalive`, `mtu`.
+
+**Moving a mesh from tcp to WireGuard.** Warren keeps one session per member
+and uses whichever route it dialled first, so a mesh keeps running over tcp
+until tcp is stopped. To move node S, with the sponsor L, both running the
+preset (tcp and WireGuard on):
+
+1. Check that the WireGuard routes are up. On L, `warren status` lists the
+   `wireguard-netstack` route to S as `up`, and on S (`warren status
+   --node S`) the routes to every peer S must reach are `up` on
+   `wireguard-netstack`. A route that is waiting behind the tcp session
+   shows `up` too. The check is Warren's route state, not a handshake count.
+2. From L, `warren stop tcp --node S`. This is a remote change to a Program
+   that fills a Link role, so it is committed under the lockout guard: if L
+   cannot reach S over a fresh pipe within the 120 s confirm window, S rolls
+   the stop back by itself and tcp returns. No ssh rescue is needed.
+3. Stop tcp on L last, locally, with `warren stop tcp`. A local stop is not
+   guarded, so check L's routes first. If sessions do not come back on
+   `wireguard-netstack`, `warren start tcp` on L restores them. Afterwards
+   the tcp routes that stay (the sponsor's and the joiners') show
+   `link down`; that is expected.
+
+**Adding a node to a WireGuard-only mesh** needs tcp on the sponsor again for
+the join (`warren start tcp`), because a join needs a link with an advertised
+address and this link has none. Stop it again once the new node's routes show
+`up`. **Leaving** works as usual; repeat `warren mesh leave` if it ends with `409`
+because no route was up. After a leave the other members keep the leaver as
+a WireGuard peer for 10 minutes so the acknowledgement gets back.
+
+A node that moves (a laptop on a new network) still knows the others'
+candidates and handshakes to them, and the other side learns the new address
+by roaming. Two nodes that both moved, behind NAT, while neither has a session
+with a member that can reach both, cannot find each other over this link; use
+another link then.
+
 ## SSH link configuration
 
 The regular presets install an SSH link (Link `ssh`, program `ssh`, running
-`warren-link-ssh`) for bootstrap; `warren add warren-link-ssh` applies the
+`warren-link-ssh`) for bootstrap; `warren node add warren-link-ssh` applies the
 same objects; re-adding it changes a Link `ssh` only as
 [link-api.md](link-api.md#plugins-that-ship) says. Its Link accepts this configuration. `warrenPort` (the
 loopback port every node's plugin listens on, default 7780) is the same on

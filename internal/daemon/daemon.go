@@ -1,4 +1,4 @@
-// Package daemon is `warren run`: one node of one mesh. Its reconciler makes
+// Package daemon is `warren node run`: one node of one mesh. Its reconciler makes
 // the node's committed objects true (program directories, role sockets, the
 // supervisor's desired set), and its control API is how the local operator
 // reads and changes those objects. It starts no process itself: programs are
@@ -18,15 +18,17 @@ import (
 	"time"
 
 	"github.com/warren-mesh/warren-mesh/internal/admission"
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
 	"github.com/warren-mesh/warren-mesh/internal/mesh"
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
 	"github.com/warren-mesh/warren-mesh/internal/store"
 	"github.com/warren-mesh/warren-mesh/internal/supapi"
 	"github.com/warren-mesh/warren-mesh/internal/svc"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
-	"github.com/warren-mesh/warren-mesh/sdk/supervisor"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/joined"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/own"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/supervisor"
 )
 
 // Config of a daemon. Both directories belong to one mesh: `<state>/<mesh>`
@@ -109,6 +111,16 @@ type Daemon struct {
 	// instancesSwept is set once the first status report has removed the
 	// instance directories that a previous run left behind.
 	instancesSwept bool
+	// stateSwept is set once a status report has swept retired program
+	// state directories (instanceMu).
+	stateSwept bool
+
+	// stateMu serializes the program state directories (program_state.go):
+	// making and checking one, retiring one, and the sweep. delGen is the
+	// newest generation scanned for deleted Programs; it is in memory only.
+	// Lock order: instanceMu, then stateMu.
+	stateMu sync.Mutex
+	delGen  uint64
 
 	// secrets is the delivery state of Program secrets (secrets.go).
 	secrets secretBook
@@ -214,6 +226,11 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 	ctx, stop := context.WithCancel(ctx)
 	d := &Daemon{cfg: cfg, log: cfg.Log, node: n, adm: hub, managed: m, ctx: ctx, stop: stop,
 		run: newRunning(), flushFailed: map[string]string{}, programs: map[string]program{}, pub: map[string]published{}}
+	if d.delGen, err = n.Store().LastGen(); err != nil {
+		stop()
+		_ = n.Close()
+		return nil, err
+	}
 	d.registerStatusOwners()
 	d.svc = svc.New(svc.Config{Node: n, RuntimeDir: cfg.RuntimeDir, Log: cfg.Log, ResolveListen: d.resolveListen, ChildCurrent: d.childCurrent, Secrets: secretSource{d}})
 	d.spawn(func() { d.svc.Run(ctx) })
@@ -229,6 +246,7 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 		}
 	}
 	d.sup = supapi.New(supConfig)
+	n.Engine().SetGuardExplainer(d.explainGuard)
 	// Work out what should run before a supervisor can ask: an empty set
 	// would make it stop everything.
 	if err := d.flushStaged(); err != nil {
@@ -259,7 +277,7 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 		return fail(err)
 	}
 	if cfg.SupervisorConn != nil {
-		d.spawn(func() { _ = d.sup.ServeConn(ctx, cfg.SupervisorConn) })
+		d.spawn(func() { _ = d.sup.ServeConn(ctx, own.Wrap(cfg.SupervisorConn)) })
 	}
 	d.heartbeat.Store(time.Now().UnixNano())
 	if m != nil {
@@ -304,10 +322,7 @@ func (d *Daemon) spawn(f func()) bool {
 	if !d.enter() {
 		return false
 	}
-	go func() {
-		defer d.wg.Done()
-		f()
-	}()
+	joined.Go(&d.wg, f)
 	return true
 }
 
@@ -324,17 +339,33 @@ func (d *Daemon) enter() bool {
 }
 
 // tracked counts each request of h as work Close waits for. Its context
-// ends when the server closes the connection, which Close does first.
+// ends when the server closes the connection, which Close does first. The
+// inflight count drops before the request's wg.Done, which joined.Handler
+// calls once the counting handler has returned. Nothing here may stand in
+// for joined.Handler: the leak check relies on the frame that holds the Done
+// being joined's (see the joined package doc).
 func (d *Daemon) tracked(h http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !d.enter() {
-			upgrade.WriteError(w, http.StatusServiceUnavailable, "not-available", "shutting down")
-			return
-		}
-		defer d.wg.Done()
+	return joined.Handler(&d.wg, d.enter, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d.inflight.Add(1)
-		defer d.inflight.Add(-1) // before wg.Done
+		defer d.inflight.Add(-1)
 		h.ServeHTTP(w, r)
+	}), refuseClosing)
+}
+
+// refuseClosing answers a request that arrives once its owner is closing.
+var refuseClosing = upgrade.ErrorHandler(http.StatusServiceUnavailable, "not-available", "shutting down")
+
+// stopSoon ends the daemon after wait, unless it is ending already. The
+// goroutine is counted, so Close joins it, and it does not hold Close up.
+func (d *Daemon) stopSoon(wait time.Duration) {
+	d.spawn(func() {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			d.stop()
+		case <-d.ctx.Done():
+		}
 	})
 }
 
@@ -421,12 +452,12 @@ func (d *Daemon) Leave(ctx context.Context) error {
 
 // resumeLeave continues a departure found at start: the same signed Leave is
 // sent until a peer acknowledges it, then the wipe is finished. A node whose
-// key left without it knowing (a restored backup) waits for `warren leave`.
+// key left without it knowing (a restored backup) waits for `warren mesh leave`.
 func (d *Daemon) resumeLeave(ctx context.Context) {
 	if ok, _ := d.node.Engine().LeaveAcknowledged(); !ok {
 		if view := d.node.Engine().State().Members; view.Left(d.node.Self()) {
 			if _, err := d.node.Engine().PrepareLeave(); err != nil {
-				d.log.Warn("this node's key has left the mesh; run `warren leave` to wipe its state")
+				d.log.Warn("this node's key has left the mesh; run `warren mesh leave` to wipe its state")
 				return
 			}
 		}
@@ -477,9 +508,6 @@ func (d *Daemon) wipe() error {
 	// seed's, which the restarted Warren and its supervisor still run.
 	d.resetRefs()
 	d.log.Info("left the mesh; state wiped")
-	go func() {
-		time.Sleep(200 * time.Millisecond) // let the control answer go out
-		d.stop()
-	}()
+	d.stopSoon(200 * time.Millisecond) // let the control answer go out
 	return err
 }

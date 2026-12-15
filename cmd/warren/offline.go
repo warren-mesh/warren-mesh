@@ -13,11 +13,11 @@ import (
 
 	"github.com/warren-mesh/warren-mesh/internal/artifact"
 	"github.com/warren-mesh/warren-mesh/internal/bundle"
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
 	"github.com/warren-mesh/warren-mesh/internal/object"
-	"github.com/warren-mesh/warren-mesh/internal/platform"
 	"github.com/warren-mesh/warren-mesh/internal/preset"
-	"github.com/warren-mesh/warren-mesh/sdk/version"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/platform"
+	"github.com/warren-mesh/warren-mesh/sdk/go/version"
 )
 
 // Commands that need no running node: building bundles, the artifact store

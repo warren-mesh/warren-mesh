@@ -6,8 +6,9 @@ A release is a `v*` tag. Pushing one runs [.github/workflows/release.yml](.githu
 2. **release** builds with goreleaser ([.goreleaser.yaml](.goreleaser.yaml)) and creates a
    **draft** GitHub release with:
    - the binaries `warren`, `warren-exec`, `warren-link-tcp`, `warren-link-ssh`,
-     `warren-tailscale` and `warren-update` for linux, darwin and windows on amd64 and arm64, and
-     `warren-systemd` for linux, each named `<binary>-<os>-<arch>` (`.exe` on Windows), which is
+     `warren-link-wireguard-netstack`, `warren-tailscale` and `warren-update`
+     for linux, darwin and windows on amd64 and arm64, and `warren-systemd`
+     for linux, each named `<binary>-<os>-<arch>` (`.exe` on Windows), which is
      the URL the presets name;
    - an SPDX SBOM for each binary;
    - `checksums.txt`, signed with cosign keyless (`checksums.txt.sigstore.json`);
@@ -23,7 +24,7 @@ A release is a `v*` tag. Pushing one runs [.github/workflows/release.yml](.githu
    - the presets `linux-systemd`, `linux-exec`, `darwin-exec`, `windows-exec` and `minimal` for
      every platform they cover, `<preset>-<os>-<arch>.yaml` and `.yaml.minisig`;
    - a release bundle per platform, `warren-<version>-<os>-<arch>.tar.gz` and `.tar.gz.minisig`:
-     the platform's default preset and the binaries it names, for `warren install --bundle`
+     the platform's default preset and the binaries it names, for `warren node install --bundle`
      without network access.
 
    Every signature is then verified by the same `warren` with only its built-in keys, so a
@@ -94,7 +95,8 @@ numbered keys, is not done.
 
 Set these once:
 
-- a tag ruleset for `refs/tags/v*` so only maintainers can create, update or delete release tags;
+- a tag ruleset for `refs/tags/v*` so only maintainers can create, update or delete release tags, and
+  the same rules for `refs/tags/sdk/go/v*`, which are the tags of the SDK module;
 - the environment `release` with a required reviewer and deployment tags `v*` only, holding the
   private key secrets;
 - the repository variables of the table above.
@@ -106,7 +108,7 @@ environment's secrets.
 ## Cutting a release
 
 1. Make sure `main` is green.
-2. Set `Release` in `sdk/version/version.go` to the new version's `X.Y.Z`, never with a pre-release.
+2. Set `Release` in `sdk/go/version/version.go` to the new version's `X.Y.Z`, never with a pre-release.
    The release build stamps `channel=release` and, from the tag, the pre-release (`prerelease=rc.1`
    for `v0.1.0-rc.1`), so the binaries report the tag without its `v`. Any other build reports
    `X.Y.Z-dev.<commit time as YYYYMMDDHHMMSS>.g<hash7>` (`.dirty` before the hash for a modified tree), which sorts below every candidate and the release. The workflow fails the
@@ -114,16 +116,28 @@ environment's secrets.
 3. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, add a new empty
    `## [Unreleased]` above it, and add or update the version links at the bottom. The release
    fails when the version has no section; check with `go run ./scripts/changelog vX.Y.Z`.
-4. Commit and get it onto `main`, then tag the commit and push the tag:
+4. Run `go run ./scripts/modules release-prep X.Y.Z[-rc.N]`, which sets `require
+   github.com/warren-mesh/warren-mesh/sdk/go vX.Y.Z` in every module (the replace directives stay,
+   so the repository still builds against its own SDK). Put changes to the SDK in an `### SDK`
+   subsection of the version's CHANGELOG section, and replace every `vNEXT` in the CHANGELOG with
+   `vX.Y.Z` (`grep -n vNEXT CHANGELOG.md`).
+5. Commit and get it onto `main`, then tag the commit twice, the release and the SDK module, and push
+   both atomically (the SDK tag goes only to the organization repository, where the module path
+   resolves):
 
    ```bash
    git tag -s vX.Y.Z -m vX.Y.Z
-   git push origin vX.Y.Z
+   git tag -s sdk/go/vX.Y.Z -m "Warren Go SDK vX.Y.Z"
+   git push --atomic upstream main vX.Y.Z sdk/go/vX.Y.Z
    ```
 
-5. Approve the `sign` job when it asks. When the workflow is green, open the draft release, read
+   `release.yml` runs on `vX.Y.Z` only; its `tags: ["v*"]` does not match `sdk/go/v...`. Its
+   `release` job runs `go run ./scripts/modules release-check`, and its `sdk-tag` job proves
+   after the release that every module builds without the replace against the SDK as tagged.
+
+6. Approve the `sign` job when it asks. When the workflow is green, open the draft release, read
    it, and publish it.
-6. On `main`, set `Release` to the next patch version, so builds after the tag are development builds
+7. On `main`, set `Release` to the next patch version, so builds after the tag are development builds
    of the next release and cannot be mistaken for the tag.
 
 Until a release is published, a development build of it looks up named presets (`linux-exec` and
@@ -136,6 +150,21 @@ without build metadata; the workflow refuses anything else.
 A failed release can be retried by rerunning the workflow: goreleaser reuses the existing draft and
 replaces its assets, and the signing job replaces the presets and bundles. Once a release is
 published, do not rerun it or move the tag: fix what was wrong and release the next patch version.
+Once the SDK tag was pushed, never re-cut the release on a different commit under the same number
+(see the permanence note below).
+
+### Permanence of the SDK tags
+
+Once the organization repository is public, the first fetch of `sdk/go/vX.Y.Z` through
+proxy.golang.org freezes it, and sum.golang.org records its hash forever. Therefore an SDK tag is
+never moved or deleted. Rerunning the workflow on the same, unmoved tags is fine; what is never done
+is re-cutting a release on a different commit under the same number once its SDK tag was pushed: a
+fix takes the next patch version. Every `-rc.N` tag also creates a permanent `sdk/go/v...-rc.N`. A bad
+SDK version is marked with a `retract` line in `sdk/go/go.mod` in the next release. The module path
+`github.com/warren-mesh/warren-mesh/sdk/go` is permanent from the first tag.
+
+Warren and the SDK are released in lockstep: `vX.Y.Z` and `sdk/go/vX.Y.Z` are tagged on the same
+commit, every release. Plugin modules are not tagged; they are released as binaries.
 
 ## Dry run
 
@@ -145,7 +174,7 @@ throwaway keys and needs only goreleaser (v2). It builds the key list from fake 
 presets and bundles with `scripts/release/sign`, verifies them with the built `warren`, and
 checks that a third, untrusted key fails. It never reads or makes a real key. With
 `WARREN_DRY_RUN_OUT=<dir>` it keeps the signed files, the binaries and the public half of the
-signing key (`trust.pub`) there, for trying `warren install --bundle ... --trust-key` with them.
+signing key (`trust.pub`) there, for trying `warren node install --bundle ... --trust-key` with them.
 
 For local work beyond the dry run, a long-lived key of your own, made with `warren preset keygen`
 and trusted through `--trust-key` or `trust.keys`, saves making a new one each time.

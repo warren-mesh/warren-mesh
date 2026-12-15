@@ -14,6 +14,7 @@ paths:
       parameters:
         - {$ref: '#/components/parameters/Kind'}
         - {$ref: '#/components/parameters/Scope'}
+        - {$ref: '#/components/parameters/Name'}
         - {$ref: '#/components/parameters/Since'}
       responses:
         '200': {$ref: '#/components/responses/View'}
@@ -50,11 +51,69 @@ paths:
       parameters:
         - {$ref: '#/components/parameters/Kind'}
         - {$ref: '#/components/parameters/Scope'}
+        - {$ref: '#/components/parameters/Name'}
         - {$ref: '#/components/parameters/Since'}
       responses:
         '200': {$ref: '#/components/responses/View'}
         '400': {$ref: '#/components/responses/BadView'}
         '403': {$ref: '#/components/responses/Refused'}
+  /v1/store/self:
+    get:
+      operationId: storeSelf
+      summary: Say which mesh, node and program this socket belongs to.
+      description: >-
+        Needs any committed StoreAccess role. `state` is `leaving` exactly
+        when the node has begun to leave (reads still answer, writes are
+        refused), else `active`. Once the node has left without a departure
+        (a restored backup taken after its Leave) the answer is 403.
+      responses:
+        '200':
+          description: The node behind the socket.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Self'}
+              example: {mesh: abcdefghijklmnopqrstuvwxyz234567, node: "ed25519:AAAA", program: wireguard-netstack, state: active}
+        '403': {$ref: '#/components/responses/Refused'}
+  /v1/store/keys/derive:
+    post:
+      operationId: storeDeriveKey
+      summary: Derive a key for this program from the node key.
+      description: >-
+        Requires `keys: true`. The key is HKDF-SHA256 of the node key's seed,
+        separated by mesh id, the program behind the socket (never a request
+        value) and the purpose. Nothing is stored: the same inputs always
+        give the same key. Warren never returns the node key or anything it
+        can be recovered from. Answers while the node is leaving. The purpose
+        is checked before the grant, so a bad purpose is 400 even for a role
+        without `keys: true`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              required: [purpose]
+              properties:
+                purpose: {type: string, minLength: 1, maxLength: 64, pattern: '^[a-z][a-z0-9.-]*$'}
+            example: {purpose: wireguard}
+      responses:
+        '200':
+          description: The derived key.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [purpose, key]
+                properties:
+                  purpose: {type: string}
+                  key: {type: string, description: "base64url without padding, 32 bytes."}
+              example: {purpose: wireguard, key: IbtfZ3KH8ZNsVAJIG1cs-PxE7iUYipk2sbWlxm-KQfo}
+        '400': {description: "The purpose is not 1 to 64 bytes of [a-z0-9.-] starting with a letter (code bad-request)."}
+        '403':
+          $ref: '#/components/responses/Refused'
+          description: "The committed StoreAccess does not grant `keys: true`, was revoked, or the node has left (code refused)."
+        '503': {description: "No node key is loaded (code not-available)."}
   /v1/store/apply:
     post:
       operationId: storeApply
@@ -207,6 +266,99 @@ paths:
         '409': {$ref: '#/components/responses/Conflict'}
         '500': {$ref: '#/components/responses/Reconcile'}
         '507': {$ref: '#/components/responses/InsufficientStorage'}
+  /v1/store/secrets/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: >-
+          The program's name for the Secret: lower case letters and digits, no
+          hyphen, so the last hyphen of `x-<program>-<name>` is the separator.
+          Warren makes the Secret `x-<program>-<name>`, which must be a DNS
+          label of at most 63 bytes.
+        schema: {type: string, pattern: '^[a-z0-9]+$', maxLength: 59}
+    put:
+      operationId: storePutSecret
+      summary: Create or replace this program's Secret, sealed to this node only.
+      description: >-
+        Requires `secrets: true`. Replaces all values under a new epoch. The
+        Secret has scope this node, lists the program, is annotated
+        `warren/by: local:<program>` and syncs like any Secret (ciphertext
+        only). A Secret of that name that does not carry the annotation (an
+        operator made it, or another program with a longer name) is refused
+        and nothing changes. Refused while the node is leaving.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+              required: [values]
+              properties:
+                values:
+                  type: object
+                  minProperties: 1
+                  maxProperties: 16
+                  description: Value name to base64url (no padding) bytes, 64 KiB of raw bytes in all.
+                  additionalProperties: {type: string}
+            example: {values: {key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8}}
+      responses:
+        '200':
+          description: The Secret and its new epoch.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, epoch]
+                properties:
+                  name: {type: string, description: "The Secret's name, x-<program>-<name>."}
+                  epoch: {type: string}
+              example: {name: x-wireguard-netstack-key, epoch: AAECAwQFBgcICQoLDA0ODw}
+        '400': {description: "Bad name, value name or encoding, more than 16 values or 64 KiB, or a Secret that does not fit the object limit (code bad-request)."}
+        '403':
+          $ref: '#/components/responses/Refused'
+          description: "The committed StoreAccess does not grant `secrets: true`, the node is leaving, or the Secret exists and this program did not create it (code refused)."
+        '409': {$ref: '#/components/responses/Conflict'}
+        '507': {$ref: '#/components/responses/InsufficientStorage'}
+    get:
+      operationId: storeGetSecret
+      summary: Read this program's Secret.
+      description: >-
+        Requires `secrets: true`. Answers only for a Secret this program made.
+        Refused while the node is leaving, like every Secret value.
+      responses:
+        '200':
+          description: The values.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [epoch, values]
+                properties:
+                  epoch: {type: string}
+                  values: {type: object, additionalProperties: {type: string, description: "base64url, no padding."}}
+              example: {epoch: AAECAwQFBgcICQoLDA0ODw, values: {key: AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8}}
+        '400': {description: "Bad name (code bad-request)."}
+        '403':
+          $ref: '#/components/responses/Refused'
+          description: "The committed StoreAccess does not grant `secrets: true`, or the node is leaving (code refused)."
+        '404': {description: "There is no such Secret of this program's, or the name is an operator's (GET does not tell them apart; PUT and DELETE answer 403 for those) (code no-target)."}
+    delete:
+      operationId: storeDeleteSecret
+      summary: Delete this program's Secret.
+      description: >-
+        Requires `secrets: true`, and is refused while the node is leaving.
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        '400': {description: "Bad name (code bad-request)."}
+        '403':
+          $ref: '#/components/responses/Refused'
+          description: "The committed StoreAccess does not grant `secrets: true`, the node is leaving, or this program did not create the Secret (code refused)."
+        '404': {description: "The Secret does not exist (code no-target)."}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/Reconcile'}
+        '507': {$ref: '#/components/responses/InsufficientStorage'}
 components:
   parameters:
     Kind:
@@ -218,6 +370,16 @@ components:
       in: query
       description: Exact full scope key.
       schema: {type: string}
+    Name:
+      name: name
+      in: query
+      description: >-
+        An exact object name. Repeat it up to 8 times to keep objects with
+        any of those names; narrows the view like `kind` and `scope`.
+        Each name is 1 to 128 bytes of `a-z0-9.-`.
+      style: form
+      explode: true
+      schema: {type: array, maxItems: 8, items: {type: string, minLength: 1, maxLength: 128, pattern: '^[a-z0-9.-]+$'}}
     Since:
       name: since
       in: query
@@ -244,7 +406,7 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
     BadView:
-      description: "An unknown kind, a scope that is not a key, or a cursor over 64 bytes (code bad-request)."
+      description: "An unknown kind, a scope that is not a key, more than 8 names or one that is empty, over-long or has a character outside `a-z0-9.-`, or a cursor over 64 bytes (code bad-request)."
       headers:
         X-Warren-Error:
           schema: {type: string}
@@ -276,6 +438,14 @@ components:
         application/json:
           schema: {$ref: '#/components/schemas/Error'}
   schemas:
+    Self:
+      type: object
+      required: [mesh, node, program, state]
+      properties:
+        mesh: {type: string, description: The 32-character mesh id, not the local install name.}
+        node: {type: string, description: "This node's key, `ed25519:...`."}
+        program: {type: string, description: The program behind the socket.}
+        state: {type: string, enum: [active, leaving]}
     Error:
       type: object
       required: [error, detail]

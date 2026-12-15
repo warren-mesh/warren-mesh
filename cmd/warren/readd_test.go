@@ -13,10 +13,11 @@ import (
 	"time"
 
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
-	"github.com/warren-mesh/warren-mesh/sdk/link"
-	"github.com/warren-mesh/warren-mesh/sdk/link/tcplink"
+	"github.com/warren-mesh/warren-mesh/internal/testbin"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link/tcplink"
 
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
 )
 
 type addNode struct {
@@ -58,7 +59,7 @@ func (n *addNode) apply(objs any) {
 	n.call("POST", "/v1/control/apply", map[string]any{"objects": objs}, nil)
 }
 
-// add runs warren add's reading and merging for a template, as the command
+// add runs warren node add's reading and merging for a template, as the command
 // does for node, and returns the objects and the notes it printed.
 func (n *addNode) add(template, node string) ([]daemon.Manifest, string) {
 	n.t.Helper()
@@ -319,7 +320,7 @@ func stringify(m map[string]json.RawMessage) map[string]string {
 // The update plugin's template: a Program, a Service and a StoreAccess.
 func updateTemplate(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "warren-update", "warren-update.warren.yaml"))
+	raw, err := os.ReadFile(testbin.Template(t, "warren-update"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +512,7 @@ func TestAddWithNothingToApply(t *testing.T) {
 	if err := runAdd(ctx, n.c, "", bin, &stdout, &stderr); err != nil {
 		t.Fatalf("add: %v (stderr %q)", err, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "warren add: nothing to apply") || !strings.Contains(stderr.String(), "left Service/web alone") {
+	if !strings.Contains(stderr.String(), "warren node add: nothing to apply") || !strings.Contains(stderr.String(), "left Service/web alone") {
 		t.Fatalf("stderr %q", stderr.String())
 	}
 }

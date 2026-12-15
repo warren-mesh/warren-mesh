@@ -5,14 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
 
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
 	"github.com/warren-mesh/warren-mesh/internal/seal"
 	"github.com/warren-mesh/warren-mesh/internal/store"
 	"github.com/warren-mesh/warren-mesh/internal/svc"
-	"github.com/warren-mesh/warren-mesh/sdk/selector"
+	"github.com/warren-mesh/warren-mesh/sdk/go/selector"
 )
 
 // The creator's side of Secrets.
@@ -29,6 +31,11 @@ type secretInput struct {
 	Nodes    selector.NodeSelectors
 	Programs *[]string
 	Data     map[string][]byte
+	// Program is set for a Secret a Program makes through store.sock: it is
+	// sealed to this node only, lists that Program and nothing else, and
+	// carries warren/by: local:<program>. A Secret of that name that does
+	// not carry the annotation is refused (receive.ErrStoreAccess).
+	Program string
 }
 
 var errSecretChanged = errors.New("the Secret changed while it was being sealed; try again")
@@ -68,7 +75,16 @@ func (d *Daemon) sealSecret(name string, in *secretInput) (*object.Version, erro
 		cur = *spec
 	}
 	nodes, programs := cur.Nodes, cur.Programs
-	if in != nil {
+	if in != nil && in.Program != "" {
+		if prev != nil && prev.Object.Metadata.Annotations[object.AnnBy] != receive.LocalSecretBy(in.Program) {
+			return nil, receive.ErrStoreAccess
+		}
+		nodes = selector.NodeSelectors{{Keys: []string{self}}}
+		programs = []string{in.Program}
+	} else if in != nil {
+		if prev != nil && strings.HasPrefix(prev.Object.Metadata.Annotations[object.AnnBy], "local:") && (in.Nodes != nil || in.Programs != nil) {
+			return nil, refuse(400, "bad-request", "a Secret a program made stays sealed to this node and listed for that program; reveal or delete it instead")
+		}
 		if in.Nodes != nil {
 			nodes = in.Nodes
 		}
@@ -190,6 +206,13 @@ func (d *Daemon) sealSecret(name string, in *secretInput) (*object.Version, erro
 		o := object.Object{Spec: raw}
 		if prev != nil {
 			o.Metadata.Labels, o.Metadata.Annotations = prev.Object.Metadata.Labels, prev.Object.Metadata.Annotations
+		}
+		if in != nil && in.Program != "" {
+			o.Metadata.Annotations = maps.Clone(o.Metadata.Annotations)
+			if o.Metadata.Annotations == nil {
+				o.Metadata.Annotations = map[string]string{}
+			}
+			o.Metadata.Annotations[object.AnnBy] = receive.LocalSecretBy(in.Program)
 		}
 		return o, nil
 	}

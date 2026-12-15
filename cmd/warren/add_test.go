@@ -17,7 +17,7 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
 )
 
-// `warren add warren-update.exe` reads warren-update.warren.yaml, the name
+// `warren node add warren-update.exe` reads warren-update.warren.yaml, the name
 // the templates have on every platform.
 func TestTemplatePathDropsExe(t *testing.T) {
 	for in, want := range map[string]string{
@@ -32,7 +32,7 @@ func TestTemplatePathDropsExe(t *testing.T) {
 	}
 }
 
-// A Link (or Admission) that exists keeps its sections when `warren add`
+// A Link (or Admission) that exists keeps its sections when `warren node add`
 // applies a template naming it: after `install --link-shared ssh=...` set
 // the mesh's port, adding the plugin again must not put the default back.
 func TestAddKeepsExistingRoleSections(t *testing.T) {
@@ -136,8 +136,8 @@ func TestApplyAndAddRefuseEveryNode(t *testing.T) {
 	}
 }
 
-// A change's reason can be written by another node (`warren add --node`
-// prints what the target answered): the line `warren add` prints is one
+// A change's reason can be written by another node (`warren node add --node`
+// prints what the target answered): the line `warren node add` prints is one
 // terminal safe line, as the one `warren apply` and the others print is.
 func TestAddPrintsRemoteReasonCleaned(t *testing.T) {
 	dir, err := os.MkdirTemp("", "wfake")
@@ -170,8 +170,10 @@ func TestAddPrintsRemoteReasonCleaned(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if err := runAdd(ctx, &client{sock: sock}, "peer", bin, &stdout, &stderr); err != nil {
-		t.Fatalf("add: %v (stderr %q)", err, stderr.String())
+	// An object that is not made fails the command, as it does for apply,
+	// and the error is as clean as the line.
+	if err := runAdd(ctx, &client{sock: sock}, "peer", bin, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "not made") {
+		t.Fatalf("add: %v (stderr %q), want a not made error", err, stderr.String())
 	}
 	if got, want := stdout.String(), "Service/web refused (bad]0;pwned fake line) generation 3\n"; got != want {
 		t.Fatalf("stdout %q, want %q", got, want)

@@ -16,10 +16,10 @@ import (
 
 	"github.com/warren-mesh/warren-mesh/internal/artifact"
 	"github.com/warren-mesh/warren-mesh/internal/bundle"
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/store"
-	"github.com/warren-mesh/warren-mesh/sdk/supervisor"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/supervisor"
 )
 
 // Cleanup of what Distributions leave behind: extracted bundles
@@ -31,7 +31,7 @@ import (
 // gcInterval is how often the loop collects.
 const gcInterval = time.Hour
 
-// GCResult is what `warren gc` reports.
+// GCResult is what `warren node gc` reports.
 type GCResult struct {
 	Bundles   []string `json:"bundles"`
 	Artifacts []string `json:"artifacts"`
@@ -471,7 +471,7 @@ func readExtracted(dir string) (*bundle.Manifest, error) {
 	return bundle.ParseManifest(files)
 }
 
-// GC is `warren gc`: collect now.
+// GC is `warren node gc`: collect now.
 func (d *Daemon) GC() (GCResult, error) {
 	res, err := d.collectGarbage(true)
 	if res.Bundles == nil {

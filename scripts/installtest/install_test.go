@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -54,7 +55,15 @@ func install(t *testing.T, args ...string) (tmp, ran string) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sh", append([]string{script}, args...)...)
-	cmd.Env = append(os.Environ(), "TMPDIR="+tmp, "HOME="+dir, "WARREN_BIN_DIR="+filepath.Join(dir, "bin"),
+	// The caller's XDG_* variables would send the script's state outside the
+	// scratch directory, so they are dropped, as the command tests do.
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "XDG_") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = append(env, "TMPDIR="+tmp, "HOME="+dir, "WARREN_BIN_DIR="+filepath.Join(dir, "bin"),
 		"WARREN_BASE_URL=file://"+release, "WARREN_REQUIRE_SIGNATURE=")
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("install.sh: %v\n%s", err, b)
@@ -77,12 +86,14 @@ func entries(t *testing.T, dir string) []string {
 }
 
 // The script leaves no temp directory behind, also when it ends by
-// exec'ing warren install, which skips its EXIT trap.
+// exec'ing warren node install, which skips its EXIT trap.
 func TestInstallCleansUp(t *testing.T) {
-	for name, args := range map[string][]string{"no arguments": nil, "warren install": {"--node", "laptop"}} {
+	for name, args := range map[string][]string{"no arguments": nil, "with arguments": {"--node", "laptop"}} {
 		t.Run(name, func(t *testing.T) {
 			tmp, ran := install(t, args...)
-			if want := strings.TrimSpace("install " + strings.Join(args, " ")); args != nil && ran != want {
+			// The command the script runs is read from the script; the
+			// command line's own test checks that it exists.
+			if want := strings.TrimSpace(scriptCommand(t) + " " + strings.Join(args, " ")); args != nil && ran != want {
 				t.Fatalf("warren ran with %q, want %q", ran, want)
 			}
 			if left := entries(t, tmp); len(left) != 0 {
@@ -90,4 +101,19 @@ func TestInstallCleansUp(t *testing.T) {
 			}
 		})
 	}
+}
+
+// scriptCommand is the words the script passes to warren before the user's
+// arguments, read from its exec line.
+func scriptCommand(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "site", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`exec "\$bin_dir/warren" (.*) "\$@"`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("install.sh has no exec line for warren")
+	}
+	return string(m[1])
 }

@@ -21,11 +21,12 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
 	"github.com/warren-mesh/warren-mesh/internal/invite"
 	"github.com/warren-mesh/warren-mesh/internal/preset"
-	"github.com/warren-mesh/warren-mesh/internal/testproc"
-	"github.com/warren-mesh/warren-mesh/sdk/supervisor"
-	"github.com/warren-mesh/warren-mesh/sdk/version"
+	"github.com/warren-mesh/warren-mesh/internal/testbin"
+	"github.com/warren-mesh/warren-mesh/sdk/go/supervisor"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testproc"
+	"github.com/warren-mesh/warren-mesh/sdk/go/version"
 
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
 )
 
 // Several meshes on one host. Four daemons run for two meshes: the host
@@ -147,7 +148,7 @@ func (e *hostEnv) ok(n *hostNode, mesh string, args ...string) string {
 
 func (e *hostEnv) status(n *hostNode, mesh string) (daemon.Status, error) {
 	var s daemon.Status
-	out, err := e.run(n, nil, "--mesh", mesh, "status")
+	out, err := e.run(n, nil, "--mesh", mesh, "status", "-o", "json")
 	if err != nil {
 		return s, fmt.Errorf("%v: %s", err, out)
 	}
@@ -159,7 +160,7 @@ func (e *hostEnv) status(n *hostNode, mesh string) (daemon.Status, error) {
 func (e *hostEnv) install(n *hostNode, mesh string, args ...string) (string, error) {
 	e.t.Helper()
 	startMeshSupervisor(e.t, n, mesh)
-	return e.run(n, nil, append([]string{"--mesh", mesh, "install", "--preset", "linux-exec", "--artifacts", e.bins,
+	return e.run(n, nil, append([]string{"--mesh", mesh, "node", "install", "--preset", "linux-exec", "--artifacts", e.bins,
 		"--trust-key", e.key}, args...)...)
 }
 
@@ -307,11 +308,7 @@ func newHostEnv(t *testing.T) *hostEnv {
 	if err := os.Mkdir(e.bins, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	build := exec.CommandContext(ctx, "go", "build", "-o", e.bins+string(filepath.Separator),
-		"../warren", "../warren-exec", "../warren-link-ssh", "../warren-link-tcp", "../warren-tailscale", "../warren-update")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build binaries: %v\n%s", err, out)
-	}
+	testbin.Build(t, ctx, e.bins, "warren", "warren-exec", "warren-link-ssh", "warren-link-tcp", "warren-link-wireguard-netstack", "warren-tailscale", "warren-update")
 	sleeper := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(e.bins, "sleeper"), "./testdata/sleeper")
 	if out, err := sleeper.CombinedOutput(); err != nil {
 		t.Fatalf("build sleeper: %v\n%s", err, out)
@@ -345,7 +342,7 @@ func TestTwoMeshesOnOneHost(t *testing.T) {
 
 	// Mesh names are validated before anything is made.
 	for _, bad := range []string{"..", "a/b", "Alpha", "lib", "con", "a_b", strings.Repeat("a", 17)} {
-		out, err := e.run(host, nil, "--mesh", bad, "install", "--preset", "linux-exec", "--artifacts", e.bins, "--trust-key", e.key)
+		out, err := e.run(host, nil, "--mesh", bad, "node", "install", "--preset", "linux-exec", "--artifacts", e.bins, "--trust-key", e.key)
 		if err == nil || !strings.Contains(out, "mesh name") {
 			t.Fatalf("mesh %q: %v %s", bad, err, out)
 		}
@@ -365,7 +362,7 @@ func TestTwoMeshesOnOneHost(t *testing.T) {
 	// attempt than the one recorded, and the refusal names the Link and
 	// the section.
 	for _, flag := range []string{"--link-config", "--link-shared"} {
-		out, err := e.run(host, nil, "--mesh", "beta", "install", "--preset", "linux-exec", "--artifacts", e.bins, "--trust-key", e.key,
+		out, err := e.run(host, nil, "--mesh", "beta", "node", "install", "--preset", "linux-exec", "--artifacts", e.bins, "--trust-key", e.key,
 			"--node", "hb", flag, "nosuch="+filepath.Join(host.home, "tcp-"+strconv.Itoa(portAlpha)+".yaml"))
 		if err == nil || !strings.Contains(out, flag+`: the preset has no Link "nosuch"`) {
 			t.Fatalf("%s for a missing Link: %v\n%q", flag, err, out)
@@ -374,14 +371,14 @@ func TestTwoMeshesOnOneHost(t *testing.T) {
 			t.Fatal("the refused install left a record")
 		}
 	}
-	out, err := e.run(host, nil, "--mesh", "alpha", "install", "--preset", "linux-exec", "--artifacts", e.bins, "--trust-key", e.key,
+	out, err := e.run(host, nil, "--mesh", "alpha", "node", "install", "--preset", "linux-exec", "--artifacts", e.bins, "--trust-key", e.key,
 		"--node", "ha", "--link-shared", e.tcpConfig(host, hostPort(t)))
 	if err == nil || !strings.Contains(out, "different install attempt") || !strings.Contains(out, "shared of Link tcp") {
 		t.Fatalf("a retry with other shared section: %v\n%s", err, out)
 	}
 	other := filepath.Join(host.home, "other-config.yaml")
 	putTestFile(t, other, "self: elsewhere\n", 0o600)
-	out, err = e.run(host, nil, "--mesh", "alpha", "install", "--preset", "linux-exec", "--artifacts", e.bins, "--trust-key", e.key,
+	out, err = e.run(host, nil, "--mesh", "alpha", "node", "install", "--preset", "linux-exec", "--artifacts", e.bins, "--trust-key", e.key,
 		"--node", "ha", "--link-shared", e.tcpConfig(host, portAlpha), "--link-config", "tcp="+other)
 	if err == nil || !strings.Contains(out, "different install attempt") || !strings.Contains(out, "config of Link tcp") {
 		t.Fatalf("a retry with another config section: %v\n%s", err, out)
@@ -402,11 +399,11 @@ func TestTwoMeshesOnOneHost(t *testing.T) {
 	if err == nil || !strings.Contains(out, "several meshes here (alpha, beta)") {
 		t.Fatalf("no choice among several meshes: %v %s", err, out)
 	}
-	out, err = e.run(host, []string{"WARREN_MESH=beta"}, "status")
+	out, err = e.run(host, []string{"WARREN_MESH=beta"}, "status", "-o", "json")
 	if err != nil || !strings.Contains(out, hb.Key) {
 		t.Fatalf("WARREN_MESH: %v %s", err, out)
 	}
-	out, err = e.run(host, []string{"WARREN_MESH=beta"}, "--mesh", "alpha", "status")
+	out, err = e.run(host, []string{"WARREN_MESH=beta"}, "--mesh", "alpha", "status", "-o", "json")
 	if err != nil || !strings.Contains(out, ha.Key) {
 		t.Fatalf("--mesh must beat WARREN_MESH: %v %s", err, out)
 	}
@@ -419,7 +416,7 @@ func TestTwoMeshesOnOneHost(t *testing.T) {
 	inviteFile := func(mesh string) string {
 		path := filepath.Join(host.home, "invite-"+mesh)
 		os.Remove(path)
-		e.ok(host, mesh, "invite", "--link", "tcp", "--out", path)
+		e.ok(host, mesh, "mesh", "invite", "--link", "tcp", "--out", path)
 		return path
 	}
 	if out, err := e.install(pa, "alpha", "--node", "pa", "--link-shared", e.tcpConfig(pa, portPA), "--join-file", inviteFile("alpha")); err != nil {
@@ -485,7 +482,7 @@ func TestTwoMeshesOnOneHost(t *testing.T) {
 	waitGet := func(n *hostNode, mesh, want string) {
 		t.Helper()
 		testwait.For(t, fmt.Sprintf("%s/%s to see %s", n.name, mesh, want), func() bool {
-			out, err := e.run(n, nil, "--mesh", mesh, "get", "Program", "--node", "*")
+			out, err := e.run(n, nil, "--mesh", mesh, "get", "Program", "--node", "*", "-o", "json")
 			return err == nil && strings.Contains(out, want)
 		})
 	}
@@ -505,7 +502,7 @@ func TestTwoMeshesOnOneHost(t *testing.T) {
 		{host, "alpha", "worker-beta", "worker-alpha", []string{hb.Key, pbS.Key}},
 		{host, "beta", "worker-alpha", "worker-beta", []string{ha.Key, paS.Key}},
 	} {
-		got := e.ok(c.n, c.mesh, "get", "Program", "--node", "*")
+		got := e.ok(c.n, c.mesh, "get", "Program", "--node", "*", "-o", "json")
 		if strings.Contains(got, c.other) || !strings.Contains(got, c.own) {
 			t.Fatalf("%s/%s objects: %s", c.n.name, c.mesh, got)
 		}
@@ -514,7 +511,7 @@ func TestTwoMeshesOnOneHost(t *testing.T) {
 			t.Fatalf("%s/%s members: %+v %v", c.n.name, c.mesh, s, err)
 		}
 		for _, k := range c.others {
-			if strings.Contains(e.ok(c.n, c.mesh, "members"), k) {
+			if strings.Contains(e.ok(c.n, c.mesh, "members", "-o", "json"), k) {
 				t.Fatalf("%s/%s lists a member of the other mesh", c.n.name, c.mesh)
 			}
 		}
@@ -623,7 +620,7 @@ func age(t *testing.T, path string) {
 	}
 }
 
-// concurrentGC runs `warren gc` in mesh alpha in a loop through the real
+// concurrentGC runs `warren node gc` in mesh alpha in a loop through the real
 // control socket. Mesh beta runs Programs from binaries in the shared store,
 // all aged to 30 days once beta lists them, so that only beta's refs file
 // keeps them; it keeps rewriting that file by applying and deleting other
@@ -686,7 +683,7 @@ func concurrentGC(t *testing.T, e *hostEnv, host *hostNode, hb daemon.Status) {
 				return
 			default:
 			}
-			out, err := e.run(host, nil, "--mesh", "alpha", "gc")
+			out, err := e.run(host, nil, "--mesh", "alpha", "node", "gc", "-o", "json")
 			if err != nil {
 				t.Errorf("gc: %v\n%s", err, out)
 				return
@@ -710,7 +707,7 @@ func concurrentGC(t *testing.T, e *hostEnv, host *hostNode, hb daemon.Status) {
 	if err := os.Mkdir(bins2, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"warren", "warren-exec", "warren-link-ssh", "warren-link-tcp", "warren-tailscale", "warren-update"} {
+	for _, name := range []string{"warren", "warren-exec", "warren-link-ssh", "warren-link-tcp", "warren-link-wireguard-netstack", "warren-tailscale", "warren-update"} {
 		raw, err := os.ReadFile(filepath.Join(e.bins, name))
 		if err != nil {
 			t.Fatal(err)
@@ -725,7 +722,7 @@ func concurrentGC(t *testing.T, e *hostEnv, host *hostNode, hb daemon.Status) {
 	startMeshSupervisor(t, gamma, "gamma")
 	installed := make(chan error, 1)
 	go func() {
-		out, err := e.run(gamma, nil, "--mesh", "gamma", "install", "--preset", "linux-exec", "--artifacts", bins2,
+		out, err := e.run(gamma, nil, "--mesh", "gamma", "node", "install", "--preset", "linux-exec", "--artifacts", bins2,
 			"--trust-key", e.key, "--node", "hg", "--link-shared", e.tcpConfig(gamma, gammaPort))
 		if err != nil {
 			err = fmt.Errorf("%v\n%s", err, out)

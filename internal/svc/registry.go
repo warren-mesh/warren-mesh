@@ -22,12 +22,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
-	"github.com/warren-mesh/warren-mesh/internal/grammar"
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/peer"
-	"github.com/warren-mesh/warren-mesh/internal/platform"
-	"github.com/warren-mesh/warren-mesh/sdk/selector"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/grammar"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/own"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/platform"
+	"github.com/warren-mesh/warren-mesh/sdk/go/selector"
 )
 
 // Limits.
@@ -64,7 +65,7 @@ type Mesh interface {
 	PeersUp() []string
 	PeerClient(key string) *http.Client
 	// OpenStream opens a stream channel to a member on a direct route.
-	OpenStream(ctx context.Context, key string, hdr http.Header) (net.Conn, error)
+	OpenStream(ctx context.Context, key string, hdr http.Header) (*own.Conn, error)
 	SetStreamHandler(h peer.StreamHandler)
 	SetPeerHandler(f func(key string) http.Handler)
 }

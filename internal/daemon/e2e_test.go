@@ -7,9 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/warren-mesh/warren-mesh/internal/svc"
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
 	"net"
 	"net/http"
 	"os"
@@ -20,14 +17,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/warren-mesh/warren-mesh/internal/svc"
+	"github.com/warren-mesh/warren-mesh/internal/testbin"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
+
 	"github.com/warren-mesh/warren-mesh/internal/mesh"
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
-	"github.com/warren-mesh/warren-mesh/internal/testproc"
-	"github.com/warren-mesh/warren-mesh/sdk/client"
-	"github.com/warren-mesh/warren-mesh/sdk/link"
-	"github.com/warren-mesh/warren-mesh/sdk/link/tcplink"
-	"github.com/warren-mesh/warren-mesh/sdk/supervisor"
+	"github.com/warren-mesh/warren-mesh/sdk/go/client"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link/tcplink"
+	"github.com/warren-mesh/warren-mesh/sdk/go/supervisor"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testproc"
 )
 
 // The end to end scenarios of the daemon (lifecycle of programs
@@ -78,8 +80,11 @@ func TestMain(m *testing.M) {
 	sleeperExe = build("sleeper", "./testdata/sleeper")
 	napperExe = build("napper", "./testdata/napper", "-trimpath", "-ldflags=-s -w")
 	crasherExe = build("crasher", "./testdata/crasher")
-	supervisorExe = build("warren-exec", "../../cmd/warren-exec")
-	updateExe = build("warren-update", "../../cmd/warren-update")
+	supervisorExe = filepath.Join(dir, "warren-exec")
+	updateExe = filepath.Join(dir, "warren-update")
+	if err := testbin.BuildTo(context.Background(), dir, "warren-exec", "warren-update"); err != nil {
+		buildErr = err
+	}
 	// Status changes must show within a test's patience.
 	programStatusInterval = 50 * time.Millisecond
 	code := m.Run()
@@ -100,6 +105,7 @@ type enode struct {
 	libDir string // the shared binary store; empty: under the state directory
 	d      *Daemon
 	link   *tcplink.Link
+	sup    *exec.Cmd // the supervisor process
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
@@ -140,6 +146,7 @@ func (n *enode) start() {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	n.sup = cmd
 	n.wg.Go(func() { _ = cmd.Wait() })
 	// The link plugin is not Warren's to start: an ExternalProgram fills
 	// the Link role, and the plugin shows up on the socket the role made.
@@ -557,7 +564,7 @@ func TestStoreViewSeparatesRemoteKinds(t *testing.T) {
 		names, _ := a.d.Objects("ServiceName", "echo", "server")
 		return len(objects) == 1 && len(names) == 1
 	})
-	objects, _, err := a.d.Node().Engine().StoreView(role, "", "")
+	objects, _, err := a.d.Node().Engine().StoreView(role, "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

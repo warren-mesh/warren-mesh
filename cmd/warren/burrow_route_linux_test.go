@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
-	sdkclient "github.com/warren-mesh/warren-mesh/sdk/client"
+	sdkclient "github.com/warren-mesh/warren-mesh/sdk/go/client"
 
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
 )
 
 // serveTestEcho is the test binary run as a Warren service: it answers every
@@ -47,13 +47,13 @@ func TestSponsorReachesBurrowedTarget(t *testing.T) {
 	r := newBurrowRig(t)
 	// The fake SSH drops the first installer reply unless this file exists.
 	putTestFile(t, filepath.Join(r.b, "reply-dropped"), "", 0600)
-	r.ok(t, r.a, "install", "--preset", "linux-exec", "--artifacts", r.bins, "--trust-key", r.key.String(), "--node", "alpha")
+	r.ok(t, r.a, "node", "install", "--preset", "linux-exec", "--artifacts", r.bins, "--trust-key", r.key.String(), "--node", "alpha")
 	testwait.For(t, "alpha's tcp and ssh links up", func() bool {
-		raw, err := r.run(r.a, "status")
+		raw, err := r.run(r.a, "status", "-o", "json")
 		var s daemon.Status
 		return err == nil && json.Unmarshal([]byte(raw), &s) == nil && s.Links["tcp"].Up && s.Links["ssh"].Up
 	})
-	out := r.ok(t, r.a, "burrow", "test@target.invalid", "--via", filepath.Join(r.bins, "warren-link-ssh"),
+	out := r.ok(t, r.a, "node", "burrow", "test@target.invalid", "--via", filepath.Join(r.bins, "warren-link-ssh"),
 		"--preset", r.second, "--artifacts", r.bins, "--trust-key", r.key.String(), "--node", "beta")
 	if !strings.Contains(out, "burrowed beta") {
 		t.Fatalf("burrow: %s", out)
@@ -78,7 +78,7 @@ spec: {program: echo, allow: ["warren@alpha"]}
 	func() {
 		defer func() {
 			if answer != "echo:hello\n" {
-				status, _ := r.run(r.a, "status")
+				status, _ := r.run(r.a, "status", "-o", "json")
 				t.Logf("no stream from the sponsor to the target: %q (%s)\nsponsor status: %s", answer, last, status)
 			}
 		}()
@@ -99,7 +99,7 @@ spec: {program: echo, allow: ["warren@alpha"]}
 		})
 	}()
 	var s daemon.Status
-	if err := json.Unmarshal([]byte(r.ok(t, r.a, "status")), &s); err != nil {
+	if err := json.Unmarshal([]byte(r.ok(t, r.a, "status", "-o", "json")), &s); err != nil {
 		t.Fatal(err)
 	}
 	found := false

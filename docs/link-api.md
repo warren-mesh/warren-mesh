@@ -7,12 +7,12 @@ on the other end: Warren proves that itself with node keys inside every pipe
 (TLS 1.3, see [architecture.md](architecture.md#the-channel)).
 
 Implemented by `internal/linkapi` (Warren's side) and the SDK package
-[sdk/link](../sdk/link) (a plugin's side: `Client`, `Route`, `Self`,
+[sdk/go/link](../sdk/go/link) (a plugin's side: `Client`, `Route`, `Self`,
 `Network`, `ReadConfig`, `ReadSections`, `ReadConfigIfServed`,
-`ReadSectionsIfServed`, `ListenRetry`). [sdk/link/bootstrap](../sdk/link/bootstrap)
-is the optional bootstrap protocol and [sdk/link/tcplink](../sdk/link/tcplink) a
-plain TCP link built on `sdk/link`. `warren-tailscale`, `warren-link-tcp` and
-`warren-link-ssh` all use `sdk/link`.
+`ReadSectionsIfServed`, `ListenRetry`). [sdk/go/link/bootstrap](../sdk/go/link/bootstrap)
+is the optional bootstrap protocol and [sdk/go/link/tcplink](../sdk/go/link/tcplink) a
+plain TCP link built on `sdk/go/link`. `warren-tailscale`, `warren-link-tcp`,
+`warren-link-ssh` and `warren-link-wireguard-netstack` all use `sdk/go/link`.
 
 Each operation uses a new HTTP/1.1 connection.
 
@@ -24,7 +24,7 @@ The plugin finds its program directory in `WARREN_PROGRAM_DIR`
 - Warren makes and listens on `link.sock`: the plugin connects to it.
 - The plugin makes and listens on `dial.sock`: Warren connects to it.
 
-The plugin listens on `dial.sock` before it reports routes. `sdk/link`
+The plugin listens on `dial.sock` before it reports routes. `sdk/go/link`
 makes `dial.sock` beside the `link.sock` it is given.
 
 ## Handshake configuration and capabilities
@@ -37,7 +37,7 @@ node's own values; `shared` holds the values every node of the mesh must carry
 identically (a joined node is warned when its `shared` differs from its
 sponsor's, and burrow copies the sponsor's). A plugin reads each key from one
 section only. A client that decodes only `config` keeps working
-(`ReadConfig` in `sdk/link`; `ReadSections` reads both). Changes to either
+(`ReadConfig` in `sdk/go/link`; `ReadSections` reads both). Changes to either
 section restart a managed link. An external plugin reads them when it starts.
 
 `ReadConfigIfServed` and `ReadSectionsIfServed` read the sections only when
@@ -76,7 +76,7 @@ is held open, and **down** when none is. The plugin keeps the connection open
 and does not send anything more on it.
 
 - `self` is this machine on the network. Warren uses `self.name` as the
-  default node name for `warren init` and `warren join`, and `self.address` as
+  default node name for `warren mesh init` and `warren mesh join`, and `self.address` as
   the route address that goes into an invite code. A plugin that cannot tell
   its own routable address should not be used to make invites.
 - `routes` is the whole list. `name` is a hint (the machine's name on this
@@ -133,7 +133,7 @@ bounds the whole exchange with a 30 s deadline and gives up (and closes the
 connection) if the plugin has not answered by then. Warren refuses on its own,
 without connecting, an address that is empty, over 512 bytes, or holds a
 space or a control character. The plugin should give up on its own dial
-sooner: `sdk/link` uses 10 s by default (`Client.DialTimeout`), as do the
+sooner: `sdk/go/link` uses 10 s by default (`Client.DialTimeout`), as do the
 plugins that ship.
 
 The plugin accepts any address Warren gives it, also one it did not list (an
@@ -143,9 +143,9 @@ back the address a joined node gave for itself).
 ## Bootstrap on dial.sock
 
 A plugin that advertises the `bootstrap` capability also answers these on
-`dial.sock` (`sdk/link/bootstrap`: `Handler` on the plugin's side,
+`dial.sock` (`sdk/go/link/bootstrap`: `Handler` on the plugin's side,
 `NewClient`, `ProbeTarget` and `Send` on the caller's side, which is
-`warren burrow`). The plugin tells them from a `CONNECT` by the request line.
+`warren node burrow`). The plugin tells them from a `CONNECT` by the request line.
 
 - `POST /v1/bootstrap/probe` accepts `{"target":"user@somewhere"}` (a body of
   at most 4096 bytes; `target` is 1 to 512 bytes without NUL, CR or LF) and
@@ -213,7 +213,7 @@ milliseconds, so this only matters with a hostile host on the same segment.
 A loopback address, or none, counts only against
 the link's 64, so a plugin that forwards connections (ssh -W) is not held
 to one address's 8. Give the remote address in `X-Warren-Link-Address` so
-one address cannot take all of the link's handshake slots. `sdk/link`
+one address cannot take all of the link's handshake slots. `sdk/go/link`
 (`Client.Incoming`) leaves the up check to Warren: it sends every
 connection and closes the ones Warren refuses.
 
@@ -266,10 +266,12 @@ exactly this, and nothing else:
    a socketpair lets its owner send descriptors to Warren). Otherwise it writes one byte, the
    acknowledgement (`K`).
 4. The plugin keeps its own copy of the socket until it reads the
-   acknowledgement or the connection ends, under a timeout, and only then
-   closes it. Then both close the unix connection. (On macOS a socket in
-   flight whose only reference is the sender's can be dropped with its
-   pending data, so the sender's copy must outlive the transfer.)
+   acknowledgement or the connection ends, under a timeout. It then closes
+   the unix connection to Warren first, and its copy of the socket after it.
+   (On macOS a socket in flight whose only reference is the sender's can be
+   dropped with its pending data, so the sender's copy must outlive the
+   transfer. Closing the unix connection first means that once the copy is
+   gone, an acknowledgement can no longer arrive for it.)
 
 Every other read on these connections is a plain read, and a plain read
 keeps no descriptor: a plugin that attaches a descriptor to its HTTP
@@ -305,7 +307,7 @@ liveness of the channels it hands over, as it is with those it copies. Warren
 shuts each handed-over socket down before closing it, because the plugin's
 copy would otherwise keep the connection open after Warren's close, and
 closes the channels of a link that goes down each on its own, so one such
-socket cannot keep the link from coming back. `sdk/link`
+socket cannot keep the link from coming back. `sdk/go/link`
 does all of this for a `Network` whose connections are `*net.TCPConn`; any
 other connection is copied.
 
@@ -321,7 +323,8 @@ the plugin closes both when both directions have ended.
   socket of the channel it was asked for. Once it has confirmed or been
   confirmed a hand over, it writes nothing on the unix connection until it
   reads the ask, answers it with one byte and one descriptor, keeps its own
-  copy of the socket until it reads the acknowledgement, then closes it and
+  copy of the socket until it reads the acknowledgement, then closes the unix
+  connection and after it its copy, and
   never changes it, or Warren's timeouts on that channel stop applying.
 - It only lists routes it can actually try to reach.
 - It accepts a `CONNECT` for any address, also one it did not list.
@@ -330,7 +333,7 @@ the plugin closes both when both directions have ended.
 
 ## Plugins that ship
 
-`warren add <binary>` applies the plugin's template of objects, the same
+`warren node add <binary>` applies the plugin's template of objects, the same
 objects the regular presets install. A template sets no `shared` or `config`
 section, so the plugin's defaults below apply. What add does with objects that
 already exist is described under
@@ -359,6 +362,39 @@ program takes `--dir` (default `$WARREN_PROGRAM_DIR`).
   can reach the port can open channels and hold handshake slots until
   Warren's deadline, which the limits only spread out, so keep the port on
   networks you trust (the default listens on every interface).
+- `warren-link-wireguard-netstack` (Link, StoreAccess and program
+  `wireguard-netstack`): WireGuard over UDP, in userspace with no tunnel
+  device, so it needs no privileges and no kernel support. It is a plain
+  Link: no `bootstrap` capability and no admission role, so a node joins over
+  another link (tcp or ssh) first. Each node publishes one Status,
+  `x.wireguard-netstack.endpoint`, with its WireGuard public key, name and
+  UDP candidates (the Link's `endpoints`, then its interface addresses), and
+  reads the same Status of every other member. Its routes are the members
+  whose advert it holds and that have completed a WireGuard handshake; an
+  address is `wireguard-netstack-<64 hex of the WireGuard public key>`. A
+  member that is removed stays a WireGuard peer for 10 minutes so its leave
+  gets acknowledged. The WireGuard key is the one Warren derives for the
+  Program ([store-api.md](store-api.md#derived-keys)), so a node has no key
+  file and re-adding the Program keeps its key (a full reinstall of Warren
+  makes a new node key and so a new WireGuard key). Inside the tunnel a node
+  has an IPv6 address derived from the mesh id and its key, nothing else is
+  reachable through it, and Warren's own channel runs over it as over any
+  link (TLS 1.3 with node keys inside WireGuard). It listens on UDP port
+  7782; a second mesh on one host needs its own `listenPort` (see the
+  [install guide](install.md#several-meshes-on-one-host)). Its Link
+  `config` keys, all optional: `listenPort` (default 7782; 0 takes an
+  ephemeral port, and the advert follows it), `endpoints` (a list of
+  `host:port`, host may be a DNS name, at most 8, advertised first),
+  `autoEndpoints` (default true: advertise this host's interface addresses),
+  `keepalive` (seconds, default 25, 0 is off), `mtu` (1280 to 1420, default
+  1420), `allowLoopbackEndpoints` (default false, for tests), `mode` (only
+  `netstack`) and `key` (only `derived`). It has no `shared` section. An
+  unknown key is ignored with a warning in the log; an invalid value exits
+  with code 2, naming the key. Flags: `--dir` (default
+  `$WARREN_PROGRAM_DIR`) and `--version`. The binary is built on the
+  repository's release Go only, because gVisor's network stack reaches into
+  the Go runtime. See the
+  [install guide](install.md#wireguard-link) for the cutover from tcp.
 - `warren-link-ssh` (Link and program `ssh`): routes are `user@host` (IPv6
   hosts use brackets). Warren channels use `ssh -W 127.0.0.1:<warrenPort>`
   and the target plugin can listen on loopback. It advertises `bootstrap`,

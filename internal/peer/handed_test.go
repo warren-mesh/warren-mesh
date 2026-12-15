@@ -11,9 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/handover"
 	"github.com/warren-mesh/warren-mesh/internal/store"
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/handover"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/own"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
 )
 
 // handedSocket is a TCP connection as Warren gets it from a link plugin: by
@@ -110,7 +111,7 @@ func TestHandedSocketMadeBlockingStillTimesOut(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		a.n.Incoming(a.ctx, warren, "203.0.113.7:4000", nil)
+		a.n.Incoming(a.ctx, own.Wrap(warren), "203.0.113.7:4000", nil)
 	}()
 	if _, _, err := authenticate(a.ctx, far, key(t), false); err != nil {
 		t.Fatal(err)
@@ -149,8 +150,12 @@ func TestOpenStreamCancelOnBlockingHandedSocket(t *testing.T) {
 	}
 	res := make(chan result, 1)
 	go func() {
-		c, err := b.n.OpenStream(ctx, linkFunc(func(context.Context, string) (net.Conn, error) { return warren, nil }), "a", a.fp(), nil)
-		res <- result{c, err}
+		c, err := b.n.OpenStream(ctx, linkFunc(func(context.Context, string) (*own.Conn, error) { return own.Wrap(warren), nil }), "a", a.fp(), nil)
+		r := result{err: err}
+		if c != nil { // not a nil *own.Conn inside a non-nil net.Conn
+			r.c = c
+		}
+		res <- r
 	}()
 	testwait.Closed(t, asked, "the open to reach the far end")
 	block()

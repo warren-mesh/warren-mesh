@@ -40,13 +40,13 @@ export PATH=~/.local/bin:$PATH   # if it is not there already
 ```
 
 The [script](site/install.sh) puts `warren` in `~/.local/bin`, checks it against the release
-checksums (and its signature when `cosign` is installed), then runs `warren install --node laptop`.
+checksums (and its signature when `cosign` is installed), then runs `warren node install --node laptop`.
 
 **2. Add the server** over SSH:
 
 ```sh
 ssh user@server loginctl enable-linger   # accept the host key; keep Warren running after logout
-warren burrow user@server --node server
+warren node burrow user@server --node server
 warren members
 ```
 
@@ -110,8 +110,8 @@ Run `warren --help` to list its commands.
 These are the programs in this repository today, and the role each one
 plays. They are not part of Warren itself: the release presets bundle them
 as a starting set. A preset runs `warren` with one supervisor
-(`warren-systemd` on Linux with systemd, `warren-exec` elsewhere), the TCP
-and SSH links and `warren-update`. `warren-tailscale` is in the presets but
+(`warren-systemd` on Linux with systemd, `warren-exec` elsewhere), the TCP,
+SSH and WireGuard links and `warren-update`. `warren-tailscale` is in the presets but
 off until you turn it on, and the `minimal` preset has only `warren` and
 `warren-exec`.
 
@@ -120,6 +120,7 @@ off until you turn it on, and the `minimal` preset has only `warren` and
 | `warren` | <a href="docs/architecture.md#on-one-machine"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/node-dark.svg"><img alt="node" src="docs/images/roles/node-light.svg"></picture></a> | The node: key, objects, channels, sockets. |
 | `warren-link-tcp` | <a href="docs/link-api.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/link-dark.svg"><img alt="link" src="docs/images/roles/link-light.svg"></picture></a> | Moves bytes over plain TCP to fixed peers. |
 | `warren-link-ssh` | <a href="docs/link-api.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/link-dark.svg"><img alt="link" src="docs/images/roles/link-light.svg"></picture></a> | Moves bytes over OpenSSH, and runs the installer on another machine for `burrow`. |
+| `warren-link-wireguard-netstack` | <a href="docs/link-api.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/link-dark.svg"><img alt="link" src="docs/images/roles/link-light.svg"></picture></a> | Moves bytes over WireGuard in userspace, with keys derived from the node key. |
 | `warren-tailscale` | <a href="docs/link-api.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/link-dark.svg"><img alt="link" src="docs/images/roles/link-light.svg"></picture></a> <a href="docs/admission-api.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/admission-dark.svg"><img alt="admission" src="docs/images/roles/admission-light.svg"></picture></a> | Moves bytes over a tailnet, and vouches for tagged tailnet machines that want to join. |
 | `warren-update` | <a href="docs/service-api.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/service-dark.svg"><img alt="service" src="docs/images/roles/service-light.svg"></picture></a> <a href="docs/store-api.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/store-access-dark.svg"><img alt="store access" src="docs/images/roles/store-access-light.svg"></picture></a> | Fetches the artifacts for upgrades from other members and URLs. |
 | `warren-systemd` | <a href="docs/supervisor-api.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/supervisor-dark.svg"><img alt="supervisor" src="docs/images/roles/supervisor-light.svg"></picture></a> | Runs Warren and the programs as systemd user units. |
@@ -127,7 +128,7 @@ off until you turn it on, and the `minimal` preset has only `warren` and
 | `warren-bench` | <a href="docs/service-api.md"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/roles/service-dark.svg"><img alt="service" src="docs/images/roles/service-light.svg"></picture></a> | Measures stream speed. Built from source only, in no preset. |
 
 You can replace any of them with your own program that speaks the same API.
-The Go SDK in [sdk](sdk) is what the programs above are built on.
+The Go SDK in [sdk/go](sdk/go) is what the programs above are built on.
 
 ## Is this just like Kubernetes?
 
@@ -157,6 +158,8 @@ thing, built for a few machines of your own rather than a cluster:
 - [docs/architecture.md](docs/architecture.md): processes, sockets, identity,
   objects, streams, limits and the threat model.
 - [docs/design.md](docs/design.md): the main design decisions and why.
+- [docs/testing-with-warren.md](docs/testing-with-warren.md): testing a program
+  against real Warren nodes, from a Go test (`sdk/go/meshtest`).
 - [docs/install.md](docs/install.md): presets, trust, install, burrow and
   several meshes on one machine.
 - [docs/updates.md](docs/updates.md): Distributions, Rollouts and upgrades.
@@ -177,16 +180,16 @@ yourself:
 ```sh
 git clone https://github.com/warren-mesh/warren-mesh
 cd warren-mesh
-go build -o ~/warren-build/bin/ ./cmd/...
+go run ./scripts/modules build -o ~/warren-build/bin/
 export PATH=~/warren-build/bin:$PATH
 TRUST_KEY=$(warren preset keygen --out ~/warren-build/local.key | awk '/^trust key/ {print $3}')
 warren preset build --name linux-systemd --platform "$(go env GOOS)/$(go env GOARCH)" \
   --artifacts ~/warren-build/bin --key ~/warren-build/local.key --out ~/warren-build/preset.yaml
-warren install --node laptop --preset ~/warren-build/preset.yaml \
+warren node install --node laptop --preset ~/warren-build/preset.yaml \
   --artifacts ~/warren-build/bin --trust-key "$TRUST_KEY"
 ```
 
-`warren burrow` takes the same `--preset`, `--artifacts` and `--trust-key`
+`warren node burrow` takes the same `--preset`, `--artifacts` and `--trust-key`
 flags.
 
 ## License

@@ -22,7 +22,7 @@
 // The keys are removed at the end; the build stays in dist/. With
 // WARREN_DRY_RUN_OUT set to a directory, the signed presets and bundles, the
 // binaries and the public half of key 1 (trust.pub) are copied there, for
-// trying `warren install` with them. GORELEASER names another goreleaser
+// trying `warren node install` with them. GORELEASER names another goreleaser
 // binary.
 package main
 
@@ -43,6 +43,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/warren-mesh/warren-mesh/internal/modules"
 	"github.com/warren-mesh/warren-mesh/scripts/release/internal/release"
 )
 
@@ -59,6 +60,13 @@ func run(stdout, stderr io.Writer) error {
 		return err
 	}
 	if err := os.Chdir(root); err != nil {
+		return err
+	}
+	var gv bytes.Buffer
+	if err := command(&gv, stderr, nil, "go", "env", "GOVERSION"); err != nil {
+		return err
+	}
+	if err := checkReleaseGo(modules.Repo, strings.TrimSpace(gv.String())); err != nil {
 		return err
 	}
 	goreleaser := os.Getenv("GORELEASER")
@@ -117,7 +125,7 @@ func run(stdout, stderr io.Writer) error {
 
 	fmt.Fprintln(stdout, "== goreleaser snapshot")
 	var glog bytes.Buffer
-	env := append(os.Environ(), "WARREN_RELEASE_KEYS="+strings.Join(keys, ","))
+	env := append(os.Environ(), "GOWORK=off", "WARREN_RELEASE_KEYS="+strings.Join(keys, ","))
 	if err := command(&glog, &glog, env, goreleaser, "release", "--snapshot", "--clean", "--skip=sign,sbom"); err != nil {
 		stderr.Write(glog.Bytes())
 		return err
@@ -230,6 +238,21 @@ func run(stdout, stderr io.Writer) error {
 }
 
 // moduleRoot is the directory of the module this program is run in.
+// checkReleaseGo refuses a Go other than modules.ReleaseGo when a released
+// binary is built on the release Go only, so a dry run, and anything built
+// from it, never links gVisor against a runtime its gate did not check.
+func checkReleaseGo(r modules.Registry, goVersion string) error {
+	if goVersion == "go"+modules.ReleaseGo {
+		return nil
+	}
+	for _, b := range r.Released() {
+		if b.GoToolchain == modules.ToolchainRelease {
+			return fmt.Errorf("%s is built on go%s only and this is %s: run the dry run with that Go (GOTOOLCHAIN=go%s)", b.Name, modules.ReleaseGo, goVersion, modules.ReleaseGo)
+		}
+	}
+	return nil
+}
+
 func moduleRoot() (string, error) {
 	out, err := exec.Command("go", "env", "GOMOD").Output()
 	if err != nil {

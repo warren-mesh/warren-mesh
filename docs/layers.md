@@ -38,7 +38,7 @@ and servers).
 
 | # | Layer | API | Default |
 |---|---|---|---|
-| 1 | **Link**: reachability, NAT, bytes between machines | [link-api.md](link-api.md) | `warren-link-tcp`, `warren-link-ssh`, `warren-tailscale` (off by default) |
+| 1 | **Link**: reachability, NAT, bytes between machines | [link-api.md](link-api.md) | `warren-link-tcp`, `warren-link-ssh`, `warren-link-wireguard-netstack`, `warren-tailscale` (off by default) |
 | 2 | **Identity**: which node is this | node keys, TLS 1.3 on every channel ([architecture.md](architecture.md#identity)) | Warren (not pluggable) |
 | 3 | **Admission**: who may become a member | [admission-api.md](admission-api.md) | invite codes, `warren-tailscale` (tag and name) |
 | 4 | **Membership and objects**: the member list and every other shared fact or wish | signed objects; membership from Endorsement and Leave objects ([architecture.md](architecture.md#membership)) | Warren (not pluggable) |
@@ -55,21 +55,26 @@ defaults; anyone can bring their own.
 ## The Go SDK
 
 The APIs are HTTP over unix sockets and can be spoken from any
-language. For Go, the SDK under [sdk/](../sdk) carries them:
+language. For Go, the SDK under [sdk/go/](../sdk/go) carries them:
 
 | Package | API |
 |---|---|
-| `sdk/client` | the service API (`service.sock`): presence, query, streams, secrets |
-| `sdk/store` | the store API (`store.sock`) of a StoreAccess role |
-| `sdk/supervisor` | the supervisor API, with `sdk/supervisor/process`, a backend for plain processes |
-| `sdk/link` | the link API (`link.sock`, `dial.sock`), with `sdk/link/bootstrap` (the optional bootstrap protocol) and `sdk/link/tcplink` (a plain TCP link) |
-| `sdk/admission` | the admission API (`admission.sock`) |
-| `sdk/selector` | the selector and peer rule syntax objects carry |
-| `sdk/fetch` | the URL fetch policy for artifacts |
-| `sdk/version` | the release version |
+| `sdk/go/client` | the service API (`service.sock`): presence, query, streams, secrets |
+| `sdk/go/store` | the store API (`store.sock`) of a StoreAccess role |
+| `sdk/go/supervisor` | the supervisor API, with `sdk/go/supervisor/process`, a backend for plain processes |
+| `sdk/go/link` | the link API (`link.sock`, `dial.sock`), with `sdk/go/link/bootstrap` (the optional bootstrap protocol) and `sdk/go/link/tcplink` (a plain TCP link) |
+| `sdk/go/admission` | the admission API (`admission.sock`) |
+| `sdk/go/selector` | the selector and peer rule syntax objects carry |
+| `sdk/go/fetch` | the URL fetch policy for artifacts |
+| `sdk/go/version` | the release version |
 
-First-party plugins (`cmd/warren-*`) are written against the SDK and import
-nothing else of Warren; a test checks it.
+The SDK is a Go module of its own (`sdk/go`, tagged `sdk/go/vX.Y.Z` with every
+Warren release) and requires nothing else of this repository. Packages under
+`sdk/go/lib` and `sdk/go/testkit` are shared by Warren and the SDK and are
+outside its compatibility promise. First-party plugins live under `plugins/`,
+each a module of its own that requires only the SDK; the compiler enforces it
+with the workspace off (`GOWORK=off`, which every tool and CI job sets), and
+`go run ./scripts/modules gen -check` and `go run ./scripts/layerlint` check it.
 
 ## Layer 1: links
 
@@ -81,7 +86,8 @@ a network cannot forge a member.
 
 A link is a Program named by a `Link` object. Warren serves `link.sock` in the
 program's directory and the plugin serves `dial.sock` there. The shipped
-links are `warren-tailscale`, `warren-link-tcp` and `warren-link-ssh`. A new
+links are `warren-tailscale`, `warren-link-tcp`, `warren-link-ssh` and
+`warren-link-wireguard-netstack`. A new
 network is a new program that speaks [link-api.md](link-api.md): a LAN,
 another VPN, libp2p with hole punching.
 
@@ -143,7 +149,7 @@ Warren from the binary in its seed, and then runs what Warren's desired set
 says, reporting status on `supervisor.sock`. It also runs Warren's
 self-updates: the upgrade check, the takeover, and the rollback to the old
 binary and snapshot when the new one fails. The shared logic is in
-`sdk/supervisor`; the shipped supervisors use systemd user units
+`sdk/go/supervisor`; the shipped supervisors use systemd user units
 (`warren-systemd`) or plain processes (`warren-exec`).
 
 ## Layer 9: updates

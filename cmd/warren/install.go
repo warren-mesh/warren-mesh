@@ -18,13 +18,13 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/bundle"
 	"github.com/warren-mesh/warren-mesh/internal/burrowproof"
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
 	"github.com/warren-mesh/warren-mesh/internal/invite"
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/preset"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
-	"github.com/warren-mesh/warren-mesh/sdk/supervisor"
-	"github.com/warren-mesh/warren-mesh/sdk/version"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/supervisor"
+	"github.com/warren-mesh/warren-mesh/sdk/go/version"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -36,7 +36,7 @@ type installFlags struct {
 	// of named Links of the preset: link name to the JSON object that goes
 	// into the Link.
 	LinkConfigs, LinkShared map[string]json.RawMessage
-	// Proof is set when `warren burrow` runs this installer: once the
+	// Proof is set when `warren node burrow` runs this installer: once the
 	// install is confirmed, the installer prints this node's key proof.
 	Proof burrowProofArgs
 }
@@ -69,7 +69,7 @@ func printBurrowProof(ctx context.Context, c *client, p burrowProofArgs) error {
 		return nil
 	}
 	var answer struct{ Key, Signature string }
-	err := c.call(ctx, http.MethodPost, "/v1/control/burrow-proof", map[string]string{"nonce": p.Nonce, "target": p.Target, "inviter": p.Inviter}, &answer)
+	err := c.call(ctx, http.MethodPost, "/v1/control/burrow-proof", map[string]string{"nonce": p.Nonce, "target": p.Target, "inviter": p.Inviter}, &answer) // output:ok prints the key and signature of the answer through outf and termOut, which clean it
 	var refusal *upgrade.Error
 	if errors.As(err, &refusal) && (refusal.Status == http.StatusNotFound || refusal.Status == http.StatusMethodNotAllowed) {
 		return errOldTarget
@@ -331,7 +331,7 @@ func install(ctx context.Context, opt daemon.InstallOptions, f installFlags, c *
 		return err
 	}
 	var status daemon.Status
-	if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &status); err != nil {
+	if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &status); err != nil { // output:ok reads the answer for its own logic and prints none of it
 		return err
 	}
 	if status.Mesh == "" {
@@ -339,7 +339,7 @@ func install(ctx context.Context, opt daemon.InstallOptions, f installFlags, c *
 			Changes []daemon.Change
 			Stopped string
 		}
-		if err := c.call(ctx, http.MethodPost, "/v1/control/apply", map[string]any{"objects": manifests}, &staged); err != nil {
+		if err := c.call(ctx, http.MethodPost, "/v1/control/apply", map[string]any{"objects": manifests}, &staged); err != nil { // output:ok shows it only in an error, which die cleans
 			return fmt.Errorf("stage install defaults: %w", err)
 		}
 		if staged.Stopped != "" {
@@ -352,14 +352,14 @@ func install(ctx context.Context, opt daemon.InstallOptions, f installFlags, c *
 		if wanted.Mode == "init" {
 			route = "/v1/control/init"
 		}
-		if err := c.call(ctx, http.MethodPost, route, joinBody, nil); err != nil {
+		if err := c.call(ctx, http.MethodPost, route, joinBody, nil); err != nil { // output:ok reads the answer for its own logic and prints none of it
 			if wanted.Mode == "invite" {
 				return errors.New("invite join failed; check the sponsor and installed links, then retry")
 			}
 			return err
 		}
 	}
-	if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &status); err != nil {
+	if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &status); err != nil { // output:ok prints the node name and key of the answer through outf, which cleans it
 		return err
 	}
 	if err := checkInstalledStatus(status, wanted); err != nil {
@@ -384,7 +384,7 @@ func checkInstalledStatus(status daemon.Status, wanted installState) error {
 
 func confirmInstalled(ctx context.Context, c *client, saved installState) error {
 	var status daemon.Status
-	if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &status); err != nil {
+	if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &status); err != nil { // output:ok prints the node name and key of the answer through outf, which cleans it
 		return err
 	}
 	if err := checkInstalledStatus(status, saved); err != nil {

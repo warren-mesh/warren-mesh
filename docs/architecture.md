@@ -16,12 +16,13 @@ services) is a separate **program** that Warren talks to over unix sockets.
 ## On one machine
 
 ```
-warren-systemd     the supervisor: started at login, starts Warren and the programs below
-warren             the node, one per mesh (Program "warren")
-warren-link-tcp    Program "tcp", filling the Link role "tcp"
-warren-tailscale   Program "tailscale", filling the Link and Admission roles "ts"
-warren-update      Program "update": a Service and a StoreAccess role
-my-service         Program "chat" with a Service "chat"
+warren-systemd                  the supervisor: started at login, starts Warren and the programs below
+warren                          the node, one per mesh (Program "warren")
+warren-link-tcp                 Program "tcp", filling the Link role "tcp"
+warren-link-wireguard-netstack  Program "wireguard-netstack", filling the Link role "wireguard-netstack"
+warren-tailscale                Program "tailscale", filling the Link and Admission roles "ts"
+warren-update                   Program "update": a Service and a StoreAccess role
+my-service                      Program "chat" with a Service "chat"
 ```
 
 What runs is described by objects (next sections): a `Program` says how to
@@ -94,9 +95,12 @@ directories it does not list that nothing registered: what ended while
 Warren was down. See
 [supervisor-api.md](supervisor-api.md#instance-states-and-who-removes-what).
 
-The supervisor gives every instance it starts two environment variables:
-`WARREN_PROGRAM_DIR` (`<runtime>/<mesh>/programs/<program>`) and
-`WARREN_INSTANCE` (`i<n>`). A program finds its sockets from these.
+The supervisor gives every instance it starts three environment variables:
+`WARREN_PROGRAM_DIR` (`<runtime>/<mesh>/programs/<program>`),
+`WARREN_PROGRAM_STATE_DIR` (`<state>/programs/<program>`, which survives
+reboots, see [service-api.md](service-api.md#the-state-directory)) and
+`WARREN_INSTANCE` (`i<n>`). A program finds its sockets from the first and
+the last.
 
 ### Names and path limits
 
@@ -136,8 +140,9 @@ chosen with `--mesh` or `WARREN_MESH` (default: the only mesh that has a
 node key here, else `default`). The local name only picks the directories,
 sockets and supervisor units; it never travels.
 
-`warren init [--node <name>]` starts a new mesh with this node as its first
-member. `warren join` and `warren install --join-file` join an existing one.
+`warren mesh init [--node <name>]` starts a new mesh with this node as its first
+member (it prints `node <name> started mesh <id>`; `-o json` prints the control
+API's answer). `warren mesh join` and `warren node install --join-file` join an existing one.
 Several meshes on one machine are several Warren processes, one per local
 mesh name, with nothing shared but the lib directory.
 
@@ -315,7 +320,7 @@ A NodePolicy holds:
 - `relay` (default true): `false` serves a peer only versions signed by this
   node or by the caller.
 
-A node without a NodePolicy accepts nothing remote. `warren install` writes
+A node without a NodePolicy accepts nothing remote. `warren node install` writes
 one with an empty `accept`, plus a rule named `admin` with `kinds: ["*"]`
 for `--grant <key>`, which `burrow` passes for the burrowing key unless
 `--unmanaged` is given.
@@ -330,7 +335,7 @@ sequence counter) is appended to the journal with checksums and fsynced before
 it is committed to SQLite; a start replays the journal from the last applied
 entry. A torn final frame is truncated; any other bad entry stops the start.
 Before a schema migration, and when a new Warren takes over in a self-update,
-Warren writes a snapshot into `snapshots/`; `warren db rollback` restores one
+Warren writes a snapshot into `snapshots/`; `warren node db rollback` restores one
 through the supervisor. `store.lock` keeps a second process off the same
 store. Quotas are in [Limits](#limits).
 
@@ -343,7 +348,7 @@ The claims are `member`, `name`, `label:<k>=<v>` and `ServiceName:<uid>`
 the identity and is an active member, except the Endorsements and Leaves that
 membership itself is built from.
 
-- **Genesis.** `warren init` signs the node's own `member` Endorsement of
+- **Genesis.** `warren mesh init` signs the node's own `member` Endorsement of
   itself, with its name, at seq 1. Its uid is the mesh id, and each node pins
   the genesis when it creates or joins the mesh.
 - **Reachability.** A key is a member while a path of live, unexpired
@@ -443,7 +448,7 @@ machine name.
 
 ### Leaving
 
-`warren leave` (`POST /v1/control/leave`) freezes publishing and signs a
+`warren mesh leave` (`POST /v1/control/leave`) freezes publishing and signs a
 **Leave** object (`Leave/<self>/node`, never deleted). Its body is the
 inventory: the digests (at most 2000) of the node's Endorsements,
 Distributions, Rollouts, Secrets and ServiceNames that stay valid after it
@@ -486,10 +491,16 @@ try (a name hint and an address only the link understands), and hands over
 channels that others opened to this machine (`POST /v1/link/channels`).
 Warren dials a route by asking `dial.sock` for a raw pipe.
 
-Warren keeps a state for every route: `up` (a session to a member runs over
-it), `no warren` (nothing answered with a channel), `not member`, `self` (the
-route leads back to this node) and `lost` (a session dropped). Every 500 ms
-it dials the routes that are due:
+Warren keeps a state for every route: `up` (it led to a member this node
+has a session with, over this route or, while it waits, another one), `no
+warren` (nothing answered with a channel), `not member`, `self` (the route
+leads back to this node), `lost` (a session dropped) and `link down` (its
+link is not up, for example its program is stopped). The session loop leaves
+a waiting route's address unchecked while the session lasts. A stream dials
+the address and records dial failures for route ordering while its caller's
+context is active. A route of a link that is down stays if it was pinned or
+learned, keeps its backoff, and is dialled again once the link is back.
+Every 500 ms Warren dials the routes that are due:
 
 - A route that leads to a member is retried after 1 second, doubling to 30
   seconds.
@@ -506,9 +517,19 @@ sponsored and the routes its members shared of the nodes they sponsored
 ([Join and admission](#join-and-admission)).
 
 Several links can run at once (for example `tcp` and `ts`); routes are per
-link. Warren only talks to members it reaches directly over a route. Objects
-spread through other members (above); streams and the service directory do
-not.
+link. A stream opens a channel of its own on a route to the member, on a link
+that is up: one on the link that carries the member's session first, then an
+`up` one. A failed stream dial moves the route behind its equals for 30
+seconds, or until a successful stream or session dial on that route. Link
+and address break ties. When a route fails before the open is sent (the dial,
+the handshake, another key), the stream tries the next route. Once the open
+is sent, the attempt ends on that route. The WireGuard link
+(`wireguard-netstack`) lists a route to a member only after the first
+handshake with it, and Warren, which keeps one session per
+member, moves a mesh onto it when the other links of that member are stopped
+([install.md](install.md#wireguard-link)). Warren only talks to members it
+reaches directly over a route. Objects spread through other members (above);
+streams and the service directory do not.
 
 ## Services and streams
 
@@ -548,7 +569,7 @@ image is not the checked executable, counts it as a failed start and shows
 the program's detail, with the fix (point the path at the real executable) and
 the path last.
 
-A **peer rule** ([sdk/selector](../sdk/selector/peer.go)) is either a string,
+A **peer rule** ([sdk/go/selector](../sdk/go/selector/peer.go)) is either a string,
 an address glob such as `chat@*` or `*@server`, or a map whose set fields must
 all hold: `address`, `name`, `labels`, `protocol`, `verified`, `serviceName`,
 `node` (a node selector) and `operator`. A Service has at most 256 rules in
@@ -684,7 +705,13 @@ A Program with a **StoreAccess** role gets `store.sock`
 in `read` (valid mesh objects and this node's committed ones), publishes its
 own Status objects (`x.<program>.*`) when `write: [Status]`, manages Children
 with `children: true`, and with `apply: true` applies Distributions and moves
-artifacts (what the update plugin uses).
+artifacts (what the update plugin uses), and with `keys: true` asks for keys
+derived from the node key, one per mesh, program and purpose (what a link
+plugin uses for its own key), and with `secrets: true` keeps Secrets of its own,
+sealed to this node alone. Any role may ask `store.sock` which mesh, node
+and program it is. A node that has begun to leave still answers reads (and
+derivations) to its programs, so a link that restarts mid-leave can carry the
+Leave out; every write stays refused, and so does reading a Secret's values.
 
 ## Secrets
 
@@ -701,7 +728,7 @@ Warren starts nothing. A **supervisor** is a separate program that starts
 Warren and then runs what Warren's desired set says. See
 [supervisor-api.md](supervisor-api.md).
 
-- **Boot.** `warren install` installs the supervisor with a boot entry that
+- **Boot.** `warren node install` installs the supervisor with a boot entry that
   starts it at login: a systemd user unit `warren-<plugin>-<mesh>.service`
   on Linux (`warren-systemd-<mesh>.service` or `warren-exec-<mesh>.service`),
   a launchd agent on macOS, and on Windows a Scheduled Task command that
@@ -731,8 +758,8 @@ Warren and then runs what Warren's desired set says. See
   one does not become ready or is not confirmed in time. See
   [updates.md](updates.md).
 
-The shared logic is in the Go SDK, [sdk/supervisor](../sdk/supervisor), with
-[sdk/supervisor/process](../sdk/supervisor/process) as a backend for plain
+The shared logic is in the Go SDK, [sdk/go/supervisor](../sdk/go/supervisor), with
+[sdk/go/supervisor/process](../sdk/go/supervisor/process) as a backend for plain
 processes. Two supervisors ship:
 
 - `warren-systemd` runs each instance, Warren included, as a transient unit
@@ -745,7 +772,7 @@ processes. Two supervisors ship:
   and starts the supervisor.
 
 Both supervisors judge a launch's process with one observation primitive
-(`internal/procobs`, exported to plugins as `process.Observe` in the SDK): a
+(`sdk/go/internal/procobs`, exported to plugins as `process.Observe` in the SDK): a
 launch is launching while its helper holds the launch lock, exited when a
 process handle opened before any read (a pidfd on Linux) says so, and every
 other read of the process only counts if it is still alive afterwards. An
@@ -754,10 +781,10 @@ reaper has recorded it. See
 [supervisor-api.md](supervisor-api.md#observing-a-launchs-process).
 
 The supervisor can be absent for a while. Programs keep running, and when it
-returns it takes up the desired set again. `warren install --supervisor
+returns it takes up the desired set again. `warren node install --supervisor
 <name>` switches supervisors.
 
-`warren add <binary>` reads the template `<binary>.warren.yaml` beside the
+`warren node add <binary>` reads the template `<binary>.warren.yaml` beside the
 binary (without `.exe`; programs are never run to ask) and applies the objects
 in it. When a template's object already exists (on this node, or with `--node`
 on the target as this node has it), add first asks who wrote it. Locally, an
@@ -814,22 +841,23 @@ too); the map is `scripts/layerlint/layers.txt`.
 
 | Layer | What goes here | May import |
 |---|---|---|
-| lib | Code that works unchanged in another project and names nothing of Warren: `internal/fsutil`, `h2c`, `hlc`, `semver`, `termsafe`, `upgrade`, and the test helpers `testwait`, `testproc`, `openapitest`. | lib |
-| framework | Mechanisms and engines with no Warren nouns (process observation, loops, change sources). Declared in the layers file; `internal/procobs` (process observation) is the first. | lib, framework |
-| vocabulary | Names Warren's nouns, holds no long-lived runtime state and opens no sockets: `object`, `grammar`, `nodekey`, `member`, `apierr`, `invite`, `burrowproof`, `seal`, `platform`, and the SDK's contract packages (`sdk`, `sdk/selector`, `sdk/version`, `sdk/store`, `sdk/fetch`, `sdk/link`, `sdk/admission`, `sdk/client`). | lib, framework, vocabulary |
-| engine | A Warren subsystem with state and I/O: `store`, `receive`, `peer`, `mesh`, `svc`, `artifact`, `bundle`, `preset`, `admission`, `linkapi`, `supapi`, `sdk/supervisor` and its `process` backend, `sdk/link/bootstrap`, `sdk/link/tcplink`. | everything below |
+| lib | Code that works unchanged in another project and names nothing of Warren: `sdk/go/lib/fsutil`, `own` (a network connection with one owner), `httpx` (serving on `own` connections), `joined` (goroutines and requests a WaitGroup counts), `h2c`, `hlc`, `semver`, `termsafe`, `upgrade` and `handover`. | lib |
+| framework | Mechanisms and engines with no Warren nouns (process observation, loops, change sources). Declared in the layers file; `sdk/go/internal/procobs` (process observation) is the first, then `internal/keyeddirs` (directories keyed by name, removed in two phases). | lib, framework |
+| vocabulary | Names Warren's nouns, holds no long-lived runtime state and opens no sockets: `object`, `grammar`, `nodekey`, `member`, `apierr`, `invite`, `burrowproof`, `seal`, `platform`, and the SDK's contract packages (`sdk/go`, `sdk/go/selector`, `sdk/go/version`, `sdk/go/store`, `sdk/go/fetch`, `sdk/go/link`, `sdk/go/admission`, `sdk/go/client`). | lib, framework, vocabulary |
+| engine | A Warren subsystem with state and I/O: `store`, `receive`, `peer`, `mesh`, `svc`, `artifact`, `bundle`, `preset`, `admission`, `linkapi`, `supapi`, `sdk/go/supervisor` and its `process` backend, `sdk/go/link/bootstrap`, `sdk/go/link/tcplink`. | everything below |
 | composition | `internal/daemon`: wires the engines together. | everything below |
-| cmd | Programs: `cmd/...` and `scripts/...`. | everything below |
-| test-only | Harnesses, fakes and end to end tests (`internal/e2e`, `scripts/installtest`, the Tailscale fakes). | anything; imported only from test files and other test-only packages |
+| cmd | Programs: `cmd/...`, `plugins/...` and `scripts/...`. | everything below |
+| test-only | Harnesses, fakes and end to end tests (`internal/e2e`, `scripts/installtest`, the Tailscale fakes, the stub standing in for the WireGuard link in root tests), and the test kit packages `sdk/go/testkit/testwait`, `conntest` (the connection conformance suite and leak check), `testfd`, `testproc`, `openapitest` and `warrentest` (the harness for Warren's own tests), and `sdk/go/meshtest`, the test helper outside projects use ([testing-with-warren.md](testing-with-warren.md)). | anything; imported only from test files and other test-only packages |
 
 Further rules. lib has no baseline, ever. Test files may reach across layers
 (a conformance test, an end to end test), except that the tests of lib and
-framework packages stay within lib and framework. The public SDK (`sdk/...`)
-may use internal lib and framework packages, and nothing else from
-`internal/` beyond the frozen list in `scripts/layerlint/baseline.txt`;
-`sdk/exports_test.go` checks that no exported identifier exposes an internal
-type. A first-party plugin (`cmd/` other than `cmd/warren`) imports nothing
-from `internal/`; its tests may use `internal/testwait`.
+framework packages stay within lib and framework. The public SDK (`sdk/go/...`)
+imports nothing of the repository outside the SDK, and that rule has no
+baseline; `sdk/go/exports_test.go` checks that no exported identifier of a
+stable SDK package exposes a type from `sdk/go/lib`, `sdk/go/testkit` or
+`sdk/go/internal`. A first-party plugin (`cmd/warren-*`, `plugins/...`)
+imports from the repository only the SDK and its own packages. The SDK and
+each plugin are Go modules of their own, built with the workspace off.
 
 **The baseline** lists the violations that already existed. It may only
 shrink: a new violation fails, and so does a baseline line that no longer
@@ -850,11 +878,12 @@ caches, loops, backoffs or change fingerprints go in it. A mechanism goes in a
 framework package; a new subsystem becomes an engine package that the daemon
 wires up.
 
-**`internal/platform` is placed honestly, not yet split.** It mixes OS calls
+**`sdk/go/lib/platform` is placed honestly, not yet split.** It mixes OS calls
 (the running executable, update support) with Warren's directory layout
-(`dirs*.go` names "warren"), so it sits in vocabulary and `sdk/supervisor`
-imports it through a baseline line. Future work: move the OS calls to lib and
-leave the directory layout in vocabulary, which removes that baseline line.
+(`dirs*.go` names "warren"), so it sits in vocabulary and `sdk/go/supervisor`
+imports it from inside the SDK (it is under `sdk/go/lib`, outside the
+compatibility promise). Future work: move the OS calls to lib and leave the
+directory layout in vocabulary.
 
 ## Steady state
 
@@ -865,7 +894,7 @@ and a full pass every 10th tick, so every 20 s) and from the long polls and
 changes that wake it; and make cross-process requests only as long polls or at
 these stated rates: the supervisor asks Warren for the desired Programs and
 reports their status every 150 ms in the Programs loop, and checks on Warren
-every 150 ms in the runner loop (`sdk/supervisor/programs.go`, `run.go`). A
+every 150 ms in the runner loop (`sdk/go/supervisor/programs.go`, `run.go`). A
 Program's published Status is also held back to one version per 10 s. Any new
 periodic work names its rate in a constant and keeps to this contract.
 `internal/e2e/idle` checks it: it runs a Warren and a supervisor with two
@@ -873,7 +902,7 @@ Programs, waits for them to settle, and fails if a file outside the logs
 changes, appears or disappears, or a process starts, over a window longer than
 a full pass. `store.Store.Queries` and `process.Starts` are the counters it
 and other tests read. `os.Chtimes` is banned in production code outside
-`internal/fsutil` by `go run ./scripts/testlint`, because a file's change time
+`sdk/go/lib/fsutil` by `go run ./scripts/testlint`, because a file's change time
 is what every hash cache keys on.
 
 ## Limits
@@ -938,7 +967,7 @@ In the mesh's state directory (`<state>/<mesh>/`):
 | `supervisor.lock`, `supervisor-programs.json` | the supervisor's lock and its instance records |
 | `supervisor-switch.lock`, `supervisor-switch.json`, `.supervisor-install.yaml` | a supervisor switch: its lock, its durable record (both supervisors, the old seed, the phase) and the seed input handed to the candidate |
 | `logs/<program>/<instance>.log` | program output, written by the supervisor: a running instance's log is truncated past 64 MiB, and the logs of the 32 newest stopped instances, 64 MiB in all, are kept |
-| `install.json`, `install.lock` | the record of `warren install`, so a retry resumes, and the lock that keeps two installs of one mesh apart |
+| `install.json`, `install.lock` | the record of `warren node install`, so a retry resumes, and the lock that keeps two installs of one mesh apart |
 | `burrow/` | `burrow` attempts, one per target |
 
 In the lib directory, shared by every mesh: `sha256/<hex>/<name>` (binaries

@@ -9,11 +9,15 @@ on:
   # A weekly run, so govulncheck notices new advisories without a change.
   schedule:
     - cron: "17 5 * * 1"
+  # By hand, for example to run the macOS job on a branch.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
+  # Every module is built alone: a workspace would let a plugin compile an import of the core.
+  GOWORK: "off"
   # The jobs run the process tests without a scope (the fallback limits a helper's
   # threads); the scope job below turns the scope on and requires it.
   WARREN_TEST_SANDBOX: fallback
@@ -32,7 +36,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go }}
-      - run: go test -race -short ./...
+          cache-dependency-path: "**/go.sum"
+      - run: go run ./scripts/modules go test -race -short ./...
+      - name: own primitives, and under every order of their racing events (owntest build)
+        run: go run ./scripts/modules go test -race -count=1 -tags owntest -- ./sdk/go/lib/own/
+      - name: the SDK's dial under a cancel at a named point (owntest build)
+        run: go run ./scripts/modules go test -race -count=1 -tags owntest -run 'TestDialCancelAsTheAnswerArrives' -- ./sdk/go/client/
 
   full:
     # Every test at full length, including the end-to-end meshes and the
@@ -46,7 +55,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
-      - run: go test -race -timeout 40m ./...
+          cache-dependency-path: "**/go.sum"
+      - run: go run ./scripts/modules go test -race -timeout 40m ./...
 
   one-cpu:
     # The process-heavy packages on one CPU, without -race, because the races
@@ -62,12 +72,13 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
+          cache-dependency-path: "**/go.sum"
       - name: build the test binaries on all CPUs
-        run: go test -count=1 -run '^$' ./internal/procobs/... ./sdk/supervisor/... ./cmd/warren-systemd/... ./internal/daemon/... ./internal/mesh/... ./internal/peer/... > /dev/null
+        run: go run ./scripts/modules go test -count=1 -run '^$' -- ./sdk/go/internal/procobs/... ./sdk/go/supervisor/... ./plugins/warren-systemd/... ./internal/daemon/... ./internal/mesh/... ./internal/peer/... > /dev/null
       - name: the process-heavy packages on one CPU
         env:
           WARREN_TEST_TIMEOUT_SCALE: "4"
-        run: GOMAXPROCS=1 taskset -c 0 go test -short -count=1 -shuffle=on -timeout 25m ./internal/procobs/... ./sdk/supervisor/... ./cmd/warren-systemd/... ./internal/daemon/... ./internal/mesh/... ./internal/peer/...
+        run: GOMAXPROCS=1 taskset -c 0 go run ./scripts/modules go test -short -count=1 -shuffle=on -timeout 25m -- ./sdk/go/internal/procobs/... ./sdk/go/supervisor/... ./plugins/warren-systemd/... ./internal/daemon/... ./internal/mesh/... ./internal/peer/...
 
   scope:
     # The path a developer machine takes: the test binaries re-exec into a
@@ -84,6 +95,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
+          cache-dependency-path: "**/go.sum"
       - name: start a user systemd manager
         run: |
           uid=$(id -u)
@@ -104,17 +116,22 @@ jobs:
         env:
           WARREN_TEST_SLICE_RESET: "1"
         run: |
-          go test -race -count=1 -v -timeout 20m ./internal/warrentest/... | tee scope.log
+          go run ./scripts/modules go test -race -count=1 -v -timeout 20m -- ./sdk/go/testkit/warrentest/... | tee scope.log
           if grep -E -- '--- SKIP: ' scope.log | grep -vE -- '--- SKIP: TestNested'; then
             echo "a test that is not a nested inner test was skipped"
             exit 1
           fi
-      - run: go test -race -count=1 -timeout 25m ./sdk/supervisor/... ./internal/procobs/... ./cmd/warren-systemd/... ./internal/daemon/...
+      - run: go run ./scripts/modules go test -race -count=1 -timeout 25m -- ./sdk/go/supervisor/... ./sdk/go/internal/procobs/... ./plugins/warren-systemd/... ./internal/daemon/...
 
   macos:
     # macOS has no MSG_CMSG_CLOEXEC and treats a message whose descriptors do
     # not fit its buffer differently from Linux, so the descriptor hand over
     # (and the tests that count descriptors) run on the real thing.
+    # Hosted macOS runners are often not available on the fork, and a job no
+    # runner picks up fails the whole run. So macOS runs on the weekly
+    # schedule, by hand, and for a release (a tag push, through
+    # workflow_call), not on every pull request and push to main.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -124,7 +141,11 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
-      - run: go test -race -count=1 ./internal/handover ./internal/linkapi ./sdk/link ./sdk/link/tcplink ./internal/testfd ./internal/fsutil ./internal/peer ./internal/warrentest
+          cache-dependency-path: "**/go.sum"
+      - run: go run ./scripts/modules go test -race -count=1 -- ./sdk/go/lib/handover ./internal/linkapi ./sdk/go/link ./sdk/go/link/tcplink ./sdk/go/testkit/testfd ./sdk/go/lib/fsutil ./internal/peer ./sdk/go/testkit/warrentest
+      # The own package has darwin code of its own (reset, send queue, TCP state):
+      # the whole package runs here, with the order suites of the owntest build.
+      - run: go run ./scripts/modules go test -race -count=1 -tags owntest -- ./sdk/go/lib/own
 
   windows:
     # The harness's parent check reads the parent's image path through the
@@ -138,7 +159,57 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
-      - run: go test -count=1 ./internal/warrentest/...
+          cache-dependency-path: "**/go.sum"
+      - run: go run ./scripts/modules go test -count=1 -- ./sdk/go/testkit/warrentest/...
+
+  wireguard:
+    # The WireGuard link plugin links gVisor, which reaches into the Go
+    # runtime (constants, type layouts, linknames), so it is built and tested on
+    # the release Go only (modules.ReleaseGo). The module tool skips it on any
+    # other Go, which keeps the test matrix above green. GOTOOLCHAIN=local makes
+    # a go line above the release Go an error instead of a download.
+    strategy:
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      GOTOOLCHAIN: local
+      # A skip off the release Go is an error here, not a green job that tested nothing.
+      WARREN_REQUIRE_RELEASE_GO: "1"
+      # The same for the end-to-end test of the link: a skip is a failure.
+      WARREN_E2E_REQUIRE_WG: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.12"
+          cache-dependency-path: "**/go.sum"
+      - name: vet for the platforms of the plugin
+        run: |
+          go run ./scripts/modules go vet -- ./plugins/warren-link-wireguard-netstack/...
+          go run ./scripts/modules -goos darwin go vet -- ./plugins/warren-link-wireguard-netstack/...
+          go run ./scripts/modules -goos windows go vet -- ./plugins/warren-link-wireguard-netstack/...
+      - name: build all six platforms, linking gVisor
+        if: matrix.runner == 'ubuntu-latest'
+        run: go run ./scripts/xbuild
+      - name: gVisor gate, items 1 and 2 (go lines, compatibility with this Go, both architectures)
+        run: go run ./scripts/modules go test -race -count=1 -- ./plugins/warren-link-wireguard-netstack/internal/gvisorcompat/
+      - name: gVisor gate, item 3 (the pair tests, including 16 MiB through a lossy relay, fifty times on amd64, once on arm64)
+        run: |
+          count=1
+          if [ "$(go env GOARCH)" = amd64 ]; then count=50; fi
+          go run ./scripts/modules go test -race -timeout 30m -count="$count" -run 'TestPacketLossStream$|TestPairJoinAdvertHandshakeAndStream$' -- ./plugins/warren-link-wireguard-netstack/internal/wgrun/
+      - name: the module's tests
+        run: go run ./scripts/modules go test -race -count=1 -- ./plugins/warren-link-wireguard-netstack/...
+      - name: end to end, three real nodes on the WireGuard link
+        run: |
+          set -o pipefail
+          go run ./scripts/modules go test -v -count=1 -timeout 30m -run '^TestWireGuardLinkEndToEnd$' -- ./internal/e2e/wireguard/ | tee "$RUNNER_TEMP/wg-e2e.log"
+          # A renamed or removed test would otherwise pass with nothing run.
+          grep -q -- '^--- PASS: TestWireGuardLinkEndToEnd ' "$RUNNER_TEMP/wg-e2e.log"
 
   lint:
     runs-on: ubuntu-latest
@@ -146,32 +217,69 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The baseline check below reads the base branch's file.
+          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # golangci-lint must be able to read the export data of the Go
           # it runs with, so the lint tools follow the release toolchain.
-          go-version: "1.26.11"
+          go-version: "1.26.12"
+          cache-dependency-path: "**/go.sum"
       - name: gofmt
         run: test -z "$(gofmt -l .)"
+      - name: module rules and generated files
+        run: go run ./scripts/modules gen -check
       - name: go mod tidy
-        run: go mod tidy -diff
+        run: go run ./scripts/modules go mod tidy -diff
       - name: test waits
         run: go run ./scripts/testlint
+      - name: lint baselines only shrink
+        # A pull request is compared with its base branch, a push with the
+        # commit the branch was at before it. A new branch has an all-zero
+        # before, and a force push one that is gone: both fall back to where
+        # the branch left main. A push to main is not checked: the pull
+        # request that it merged was, and a squash merge drops the
+        # lint-baseline trailer of the commits it squashed, so the check would
+        # fail on a growth that review had already waived.
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main')
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            base="origin/$BASE_REF"
+          else
+            base="$BEFORE"
+            if [ -z "$base" ] || [ "$base" = 0000000000000000000000000000000000000000 ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+              base="$(git merge-base origin/main HEAD)"
+            fi
+          fi
+          go run ./scripts/testlint -since "$base"
       - name: package layers
         run: go run ./scripts/layerlint
-      - run: go vet ./...
-      - name: go vet for darwin and windows
-        run: GOOS=darwin go vet ./... && GOOS=windows go vet ./...
+      - run: go run ./scripts/modules go vet ./...
+      - name: go vet with the owntest build, and for darwin and windows
+        run: |
+          go run ./scripts/modules go vet -tags owntest -- ./sdk/go/lib/own/
+          go run ./scripts/modules -goos darwin go vet ./... && go run ./scripts/modules -goos windows go vet ./...
+          go run ./scripts/modules -goos darwin go vet -tags owntest -- ./sdk/go/lib/own/
       - name: build all six platforms
         run: go run ./scripts/xbuild
       - name: third-party notices cover every linked module
         run: go run ./scripts/notices -check
       - name: staticcheck
-        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+        run: go run ./scripts/modules tool staticcheck ./...
+      - name: staticcheck with the owntest build, and for darwin
+        run: |
+          # the tool is built for the host, and the target applies to its runs only
+          go run ./scripts/modules tool staticcheck -tags owntest -- ./sdk/go/lib/own/
+          go run ./scripts/modules -goos darwin tool staticcheck -- ./sdk/go/lib/own/
+          go run ./scripts/modules -goos darwin tool staticcheck -tags owntest -- ./sdk/go/lib/own/
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+        run: go run ./scripts/modules tool govulncheck ./...
       - name: golangci-lint
-        run: go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.13.2 run ./...
+        run: go run ./scripts/modules tool golangci-lint run ./...
       - name: actionlint
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: shellcheck the install script

@@ -8,13 +8,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
 	"github.com/warren-mesh/warren-mesh/internal/store"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
-	"github.com/warren-mesh/warren-mesh/sdk/supervisor"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/joined"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/supervisor"
 )
 
 // The host side of the lockout guard and Rollout health:
@@ -79,8 +81,22 @@ func (d *Daemon) checkGuards() {
 
 // guardPluginsReady reports whether every plugin the guarded generation
 // replaced is ready: no role or object of it failed to reconcile, every
-// Link it touches is up, and every managed Program filling a role it
-// touches runs.
+// Link it touches is up unless its Program is stopped, and every managed
+// Program filling a role it touches runs its new spec.
+//
+// A Program the generation stopped or deleted is not waited on for its Link,
+// which stays registered while the process drains and then goes down: that
+// would depend on when a sample lands. Instead the guard is ready only once
+// the supervisor reports no instance of the Program that has not ended,
+// because until then the Link still carries sessions and the principal could
+// confirm over the very route the change removes. So ready means the stopped
+// Program's process has gone; that the principal can still reach the node
+// some other way is proven only by its confirm over a fresh channel. If the
+// stopped Program was the last route, none arrives and the guard rolls back.
+//
+// A changed enabled Program is ready only when the supervisor reports it
+// running with the digest of its new spec: until the supervisor's next pass
+// its report still shows the old process, which still serves the Link.
 func (d *Daemon) guardPluginsReady(g *store.Guard) bool {
 	gen, err := d.node.Store().Generation(g.Gen)
 	if err != nil {
@@ -101,18 +117,18 @@ func (d *Daemon) guardPluginsReady(g *store.Guard) bool {
 		}
 		changed[id.Kind+"/"+id.Name] = true
 	}
+	if d.drainingProgram(changed, progs) != "" {
+		return false
+	}
 	st := d.sup.Status()
 	links := d.node.Links()
 	for name, p := range progs {
-		touched := changed[object.KindProgram+"/"+name] || changed[object.KindExternalProgram+"/"+name]
-		for _, r := range p.Roles {
+		// An ExternalProgram is always built enabled (reconcile.go).
+		stopped := !p.Enabled
+		for _, r := range touchedRoles(p, changed) {
 			kind, id, _ := strings.Cut(r, ":")
-			roleKind := map[string]string{"link": object.KindLink, "admission": object.KindAdmission,
-				"store": object.KindStoreAccess, "supervisor": object.KindSupervisor}[kind]
-			if roleKind == "" || !(touched || changed[roleKind+"/"+id]) {
-				continue
-			}
-			if roleKind == object.KindLink {
+			roleKind := roleKinds[kind]
+			if roleKind == object.KindLink && !stopped {
 				srv := links[id]
 				if srv == nil {
 					return false
@@ -121,24 +137,109 @@ func (d *Daemon) guardPluginsReady(g *store.Guard) bool {
 					return false
 				}
 			}
-			if !p.External && p.Enabled && st[name].State != supervisor.StateRunning {
+			// A Program that failed to start has no digest, so is never ready.
+			if !p.External && p.Enabled && (st[name].State != supervisor.StateRunning || st[name].Spec != p.Digest) {
 				return false
 			}
 		}
 	}
-	// A changed Link that no program fills is not ready either.
+	// A changed Link needs no check of its own. Reconcile gives every Link
+	// without a problem the role "link:<id>" on its filler (a problem fails
+	// the guard above), so the loop above reaches it as a touched role: an
+	// enabled filler must have it up, and a stopped one is waited on for its
+	// process instead.
+	return true
+}
+
+var roleKinds = map[string]string{"link": object.KindLink, "admission": object.KindAdmission,
+	"store": object.KindStoreAccess, "supervisor": object.KindSupervisor}
+
+// touchedRoles is the plugin roles of a Program that the generation touched:
+// all of them when it changed the Program, else those whose object it changed.
+func touchedRoles(p program, changed map[string]bool) []string {
+	touched := changed[object.KindProgram+"/"+p.Name] || changed[object.KindExternalProgram+"/"+p.Name]
+	var out []string
+	for _, r := range p.Roles {
+		kind, id, _ := strings.Cut(r, ":")
+		if roleKind := roleKinds[kind]; roleKind != "" && (touched || changed[roleKind+"/"+id]) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// drainingProgram names a Program the generation stopped (still in the
+// programs view, disabled, with a touched role) or deleted (gone from it, or
+// replaced by an ExternalProgram of the same name) whose process the
+// supervisor still reports, or "".
+func (d *Daemon) drainingProgram(changed map[string]bool, progs map[string]program) string {
+	live := map[string]bool{}
+	for _, in := range d.sup.Instances() {
+		// A disabled or removed program with nothing left has an entry that
+		// is only "stopped". An entry that is "failed" counts as live on
+		// purpose: it is either an instance the supervisor cannot inspect
+		// (its process may be alive) or a crash-loop backoff of a pass that
+		// ran before it saw the change, which may still restart it. The
+		// first pass that saw the change replaces it with "stopped".
+		if in.State != supervisor.StateStopped {
+			live[in.ID] = true
+		}
+	}
+	for name, p := range progs {
+		if !p.Enabled && live[name] && len(touchedRoles(p, changed)) > 0 {
+			return name
+		}
+	}
 	for key := range changed {
-		if id, ok := strings.CutPrefix(key, object.KindLink+"/"); ok {
-			if v, err := d.committed(object.KindLink, id); err == nil && !v.Deleted {
-				if srv := links[id]; srv == nil {
-					return false
-				} else if _, up := srv.Up(); !up {
-					return false
-				}
+		if name, ok := strings.CutPrefix(key, object.KindProgram+"/"); ok {
+			if p, there := progs[name]; (!there || p.External) && live[name] {
+				return name
 			}
 		}
 	}
-	return true
+	return ""
+}
+
+// explainGuard is what a guard that missed its ready deadline was waiting
+// for, when it is a process still draining. It runs under the engine's lock.
+func (d *Daemon) explainGuard(g *store.Guard) string {
+	gen, err := d.node.Store().Generation(g.Gen)
+	if err != nil {
+		return ""
+	}
+	changed := map[string]bool{}
+	for _, c := range gen.Changes {
+		if id, err := object.ParseKey(c.Key); err == nil {
+			changed[id.Kind+"/"+id.Name] = true
+		}
+	}
+	d.mu.Lock()
+	progs := d.programs
+	d.mu.Unlock()
+	if name := d.drainingProgram(changed, progs); name != "" {
+		return name + " still stopping"
+	}
+	// An edited filler is stopped before its new spec starts, and drains
+	// under its stopTimeout the same way.
+	if name := d.oldSpecProgram(changed, progs); name != "" {
+		return name + " old spec still stopping"
+	}
+	return ""
+}
+
+// oldSpecProgram names an enabled Program the generation touched whose old
+// process the supervisor is stopping under another spec, or "". A rolling
+// plugin (with replace) keeps its old instance running until the new one is
+// ready: that is not a drain.
+func (d *Daemon) oldSpecProgram(changed map[string]bool, progs map[string]program) string {
+	for _, in := range d.sup.Instances() {
+		p, ok := progs[in.ID]
+		if ok && p.Enabled && !p.External && p.Digest != "" && in.State == supervisor.StateStopping &&
+			in.Spec != p.Digest && len(touchedRoles(p, changed)) > 0 {
+			return in.ID
+		}
+	}
+	return ""
 }
 
 // commitOf is the keys a generation changed and the time it committed. A
@@ -290,13 +391,13 @@ func (d *Daemon) serveManage(key string, w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	// The watcher reads the store: the request ends only after it has.
-	watched := make(chan struct{})
+	var watcher sync.WaitGroup
 	defer func() {
 		cancel()
-		<-watched
+		watcher.Wait()
 	}()
-	go func() {
-		defer close(watched)
+	watcher.Add(1)
+	joined.Go(&watcher, func() {
 		for {
 			changed := e.State().Changed
 			if ok, err := e.Accepted(key, grant); err != nil || !ok {
@@ -310,7 +411,7 @@ func (d *Daemon) serveManage(key string, w http.ResponseWriter, r *http.Request)
 			case <-time.After(time.Second):
 			}
 		}
-	}()
+	})
 	r = r.WithContext(ctx)
 	if d.managed == nil {
 		supervisor.ServeLogs(w, r, d.cfg.StateDir)

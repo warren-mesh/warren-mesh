@@ -19,12 +19,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
-	"github.com/warren-mesh/warren-mesh/internal/handover"
-	"github.com/warren-mesh/warren-mesh/internal/testfd"
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
-	"github.com/warren-mesh/warren-mesh/sdk/link"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/handover"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/own"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testfd"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
 )
 
 type tcpNet struct{}
@@ -38,18 +39,34 @@ type rig struct {
 	s      *Server
 	c      *link.Client
 	routes chan []Route
-	in     chan net.Conn
+	in     chan *own.Conn
 	sock   string
 	cancel context.CancelFunc // stops the plugin
 
 	incMu sync.Mutex
-	inc   func(net.Conn, string, func()) // what Warren does with an incoming channel
+	inc   func(*own.Conn, string, func()) // what Warren does with an incoming channel
+
+	dialMu sync.Mutex
+	dialed []net.Conn // connections a test opened or was handed and keeps open
+	over   bool       // the test ended: what arrives later is closed at once
+}
+
+// keep closes c when the test ends, or now if it has. Safe from any goroutine
+// (a server goroutine can hand over a channel after the test returned).
+func (r *rig) keep(c net.Conn) {
+	r.dialMu.Lock()
+	defer r.dialMu.Unlock()
+	if r.over {
+		c.Close()
+		return
+	}
+	r.dialed = append(r.dialed, c)
 }
 
 // setIncoming replaces what Warren does with an incoming channel. The
 // server is already serving, so the swap goes through a lock rather than
 // writing the server's Handlers.
-func (r *rig) setIncoming(f func(net.Conn, string, func())) {
+func (r *rig) setIncoming(f func(*own.Conn, string, func())) {
 	r.incMu.Lock()
 	r.inc = f
 	r.incMu.Unlock()
@@ -68,22 +85,31 @@ func newRigWith(t *testing.T, tune func(*Server)) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &rig{routes: make(chan []Route, 16), in: make(chan net.Conn, 16), sock: sock}
+	r := &rig{routes: make(chan []Route, 16), in: make(chan *own.Conn, 16), sock: sock}
 	r.s = New("tcp", filepath.Join(dir, "dial.sock"), Handlers{
 		Routes: func(rs []Route) { r.routes <- rs },
-		Incoming: func(c net.Conn, address string, done func()) {
+		Incoming: func(c *own.Conn, address string, done func()) {
 			r.incMu.Lock()
 			f := r.inc
 			r.incMu.Unlock()
+			r.keep(c) // the handlers of these tests may never close what they are given
 			f(c, address, done)
 		},
 	})
-	r.inc = func(c net.Conn, _ string, done func()) { done(); r.in <- c }
+	r.inc = func(c *own.Conn, _ string, done func()) { done(); r.in <- c }
 	if tune != nil {
 		tune(r.s)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	t.Cleanup(func() {
+		r.dialMu.Lock()
+		defer r.dialMu.Unlock()
+		r.over = true
+		for _, c := range r.dialed {
+			c.Close()
+		}
+	})
 	go r.s.Serve(ctx, ln)
 	r.c = &link.Client{Socket: sock, Self: link.Self{Name: "a", Address: "x"}, Net: tcpNet{}, BackoffMin: 10 * time.Millisecond}
 	pctx, pcancel := context.WithCancel(ctx)
@@ -150,7 +176,7 @@ func TestDialFailureAndRoundTrip(t *testing.T) {
 		t.Fatalf("%q %v", buf, err)
 	}
 	// Half close passes through: the echo ends, we see EOF.
-	upgrade.CloseWrite(c)
+	_ = c.CloseWrite()
 	if _, err := c.Read(buf); err != io.EOF {
 		t.Fatalf("want EOF, got %v", err)
 	}
@@ -162,6 +188,7 @@ func TestDownClosesChannels(t *testing.T) {
 	testwait.For(t, "the link client to be up", r.c.Up)
 	// An incoming channel through the plugin client.
 	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
 	go r.c.Incoming(context.Background(), b, "9.9.9.9:1", nil)
 	ch, _ := testwait.Recv(t, r.in, "the incoming channel")
 	go func() { a.Write([]byte("x")) }()
@@ -183,14 +210,16 @@ func TestDownClosesChannels(t *testing.T) {
 func TestUnprovenLimit(t *testing.T) {
 	r := newRig(t)
 	r.wantRoutes(t, 0)
-	r.setIncoming(func(net.Conn, string, func()) {}) // never done
+	r.setIncoming(func(*own.Conn, string, func()) {}) // never done
 	hc := func() (int, error) {
 		c, err := net.Dial("unix", r.sock)
 		if err != nil {
 			return 0, err
 		}
+		oc := own.Wrap(c)
+		r.keep(oc)
 		req, _ := http.NewRequest("POST", "http://warren/v1/link/channels", nil)
-		_, _, err = upgrade.Dial(c, req, "warren-channel")
+		_, err = upgrade.Dial(oc, req, "warren-channel")
 		var e *upgrade.Error
 		if errors.As(err, &e) {
 			return e.Status, nil
@@ -214,9 +243,11 @@ func (r *rig) channelFrom(address string) int {
 	if err != nil {
 		return 0
 	}
+	oc := own.Wrap(c)
+	r.keep(oc)
 	req, _ := http.NewRequest("POST", "http://warren/v1/link/channels", nil)
 	req.Header.Set("X-Warren-Link-Address", address)
-	_, _, err = upgrade.Dial(c, req, "warren-channel")
+	_, err = upgrade.Dial(oc, req, "warren-channel")
 	var e *upgrade.Error
 	if errors.As(err, &e) {
 		return e.Status
@@ -236,7 +267,7 @@ type heldChannels struct {
 
 func holdChannels(r *rig) *heldChannels {
 	h := &heldChannels{from: map[string]int{}}
-	r.setIncoming(func(_ net.Conn, address string, done func()) {
+	r.setIncoming(func(_ *own.Conn, address string, done func()) {
 		h.mu.Lock()
 		h.dones = append(h.dones, done)
 		h.from[link.AddressGroup(address)]++
@@ -485,8 +516,8 @@ type linkclientBody struct{ Config, Shared json.RawMessage }
 
 // underlying is the connection a tracked channel wraps.
 func underlying(c net.Conn) net.Conn {
-	if tc, ok := c.(*trackedConn); ok {
-		c = tc.Conn
+	if oc, ok := c.(*own.Conn); ok {
+		c = oc.NetConn()
 	}
 	if u, ok := c.(interface{ Unwrap() net.Conn }); ok {
 		return u.Unwrap()
@@ -526,7 +557,7 @@ func roundTrip(t *testing.T, c net.Conn) {
 	}
 }
 
-// A plugin built on sdk/link hands over the TCP connection it dialed, so the
+// A plugin built on sdk/go/link hands over the TCP connection it dialed, so the
 // channel Warren gets is that socket and the plugin copies nothing.
 func TestDialTakesTheHandedOverConnection(t *testing.T) {
 	r := newRig(t)
@@ -573,7 +604,7 @@ func TestDialWithAPluginThatCopies(t *testing.T) {
 					return
 				}
 				io.WriteString(wc, "HTTP/1.1 200 OK\r\n\r\n")
-				upgrade.Pipe(wc, nc)
+				own.Pipe(context.Background(), own.Wrap(wc), own.Wrap(nc))
 			}()
 		}
 	}()
@@ -615,7 +646,7 @@ func TestIncomingTakesTheHandedOverConnection(t *testing.T) {
 const confirm = "HTTP/1.1 200 OK\r\n" + handover.Header + ": " + handover.Value + "\r\n\r\n"
 
 // plugin is a hand written link plugin on link.sock: it sends channel
-// requests the way sdk/link does, and may do what sdk/link never would.
+// requests the way sdk/go/link does, and may do what sdk/go/link never would.
 type plugin struct {
 	t  *testing.T
 	c  *net.UnixConn
@@ -1153,7 +1184,7 @@ func TestCloseOfABlockingHandedOverSocket(t *testing.T) {
 	}
 	defer copyOf.Close()
 	copyOf.Fd() // os.File.Fd makes the shared file description blocking
-	tc := &trackedConn{Conn: warren, untrack: func() {}}
+	tc := own.Wrap(warren)
 	read := make(chan struct{})
 	go func() {
 		_, _ = tc.Read(make([]byte, 1))
@@ -1170,8 +1201,9 @@ func TestCloseOfABlockingHandedOverSocket(t *testing.T) {
 	testwait.Recv(t, read, "the blocked read to end")
 }
 
-// The link going down closes a channel whose socket was handed over, as it
-// closes one the plugin copies.
+// The link going down interrupts a channel whose socket was handed over, as
+// it does one the plugin copies: its owner closes it, and the far end then
+// sees the connection fail (a reset: the interrupt aborts a TCP socket).
 func TestDownClosesAHandedOverChannel(t *testing.T) {
 	r := newRig(t)
 	r.wantRoutes(t, 0)
@@ -1179,13 +1211,50 @@ func TestDownClosesAHandedOverChannel(t *testing.T) {
 	far, mine := tcpPairFor(t)
 	go r.c.Incoming(context.Background(), mine, "9.9.9.9:1", nil)
 	ch, _ := testwait.Recv(t, r.in, "the incoming channel")
+	defer ch.Close()
 	if _, ok := underlying(ch).(*net.TCPConn); !ok {
 		t.Fatalf("channel is a %T, want a handed over socket", underlying(ch))
 	}
 	r.cancel()
 	r.wantRoutes(t, 0)
+	testwait.Closed(t, ch.Done(), "the link to interrupt the channel")
+	_ = ch.Close()                                              // the link only interrupts: the owner closes
 	_ = far.SetReadDeadline(time.Now().Add(testwait.Timeout())) // testwait:ok a safety net on the read, the close is what ends it
-	if _, err := far.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("the remote end still open after the link went down: %v", err)
+	if _, err := far.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("the remote end did not see the connection fail after the link went down: %v", err)
+	}
+}
+
+// A channel in handshake holds one of the link's slots and one of its
+// address's, and the lease gives both back, whether it is dropped or moved
+// to whoever finishes the handshake.
+func TestTakeSlotsLeaseReleasesBoth(t *testing.T) {
+	s := New("tcp", "d", Handlers{})
+	lease, refusal := s.takeSlots(context.Background(), "10.1.2.3")
+	if refusal != "" {
+		t.Fatal(refusal)
+	}
+	if s.unproven.Load() != 1 || len(s.addrs) != 1 {
+		t.Fatalf("held %d slots, %d addresses, want 1 and 1", s.unproven.Load(), len(s.addrs))
+	}
+	lease.Drop()
+	lease.Drop()
+	if s.unproven.Load() != 0 || len(s.addrs) != 0 {
+		t.Fatalf("after Drop: %d slots, %d addresses", s.unproven.Load(), len(s.addrs))
+	}
+	lease, _ = s.takeSlots(context.Background(), "10.1.2.3")
+	done := lease.Move()
+	lease.Drop() // moved: nothing left to drop
+	if s.unproven.Load() != 1 {
+		t.Fatalf("a moved lease released early: %d", s.unproven.Load())
+	}
+	done()
+	done()
+	if s.unproven.Load() != 0 || len(s.addrs) != 0 {
+		t.Fatalf("after done: %d slots, %d addresses", s.unproven.Load(), len(s.addrs))
+	}
+	s.unproven.Store(MaxUnproven)
+	if l, refusal := s.takeSlots(context.Background(), "10.1.2.3"); l != nil || refusal == "" || len(s.addrs) != 0 {
+		t.Fatalf("a full link took a channel: %v %q (%d addresses)", l, refusal, len(s.addrs))
 	}
 }

@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
 	"github.com/warren-mesh/warren-mesh/internal/hlc"
 	"github.com/warren-mesh/warren-mesh/internal/object"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
 
 	_ "modernc.org/sqlite" // the cgo-free SQLite driver
 )
@@ -712,7 +712,7 @@ func (s *Store) HLCFloor() hlc.Time {
 	return s.floor
 }
 
-// SetHLCFloor journals a new floor (a set, not a max: `warren clock reset`
+// SetHLCFloor journals a new floor (a set, not a max: `warren node clock reset`
 // journals a floor equal to wall time).
 func (s *Store) SetHLCFloor(t hlc.Time) error {
 	_, err := s.Commit(&Mutation{HLCFloor: &t})

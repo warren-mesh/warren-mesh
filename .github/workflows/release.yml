@@ -8,6 +8,9 @@ on:
 
 permissions: {}
 
+env:
+  GOWORK: "off"
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -33,7 +36,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # A fixed Go, so a release can be rebuilt bit for bit. Raise it with each Go patch release.
-          go-version: "1.26.11"
+          go-version: "1.26.12"
+          cache-dependency-path: "**/go.sum"
           # A release is built from a clean module and build cache.
           cache: false
       - name: check the tag
@@ -55,19 +59,21 @@ jobs:
           # (no newline, CR or space), so this one line cannot add others.
           keys=$(go run ./scripts/release/keys --signing-index "$SIGNING_INDEX")
           printf 'WARREN_RELEASE_KEYS=%s\n' "$keys" >> "$GITHUB_ENV"
+      - name: the tag, the modules and the SDK tag agree
+        run: go run ./scripts/modules release-check "$GITHUB_REF_NAME"
       - name: release notes from CHANGELOG.md
         run: go run ./scripts/changelog "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
       - name: the version in the code is the tag's
-        # The binaries report sdk/version.Release, so a tag on a commit
+        # The binaries report sdk/go/version.Release, so a tag on a commit
         # that still has the old one would ship binaries that name it.
         run: |
           want="${GITHUB_REF_NAME#v}"
           pre=""
           case "$want" in *-*) pre="${want#*-}" ;; esac
-          pkg=github.com/warren-mesh/warren-mesh/sdk/version
+          pkg=github.com/warren-mesh/warren-mesh/sdk/go/version
           got="$(go run -ldflags "-X $pkg.channel=release -X $pkg.prerelease=$pre" ./cmd/warren version)"
           if [ "$got" != "$want" ]; then
-            echo "::error::the tag $GITHUB_REF_NAME says $want, but warren version says $got; set Release in sdk/version/version.go (without any pre-release)"
+            echo "::error::the tag $GITHUB_REF_NAME says $want, but warren version says $got; set Release in sdk/go/version/version.go (without any pre-release)"
             exit 1
           fi
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -129,7 +135,8 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # The signing scripts are Go programs. The same fixed Go as the release job.
-          go-version: "1.26.11"
+          go-version: "1.26.12"
+          cache-dependency-path: "**/go.sum"
           cache: false
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
@@ -180,3 +187,23 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/signed/*
+
+  sdk-tag:
+    # The released modules must build without the replace directive, against the SDK as tagged
+    # (fetched straight from the tag on GitHub). It only runs on the real repository: on a fork
+    # the module path never resolves to the fork.
+    needs: [release]
+    if: github.repository == 'warren-mesh/warren-mesh'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.12"
+          cache: false
+      - run: go run ./scripts/modules standalone "${GITHUB_REF_NAME#v}"

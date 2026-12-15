@@ -16,27 +16,12 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
 	"github.com/warren-mesh/warren-mesh/internal/store"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/httpx"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
 )
 
 func serveHTTP(ctx context.Context, ln net.Listener, h http.Handler) error {
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
-	closed := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(closed)
-		srv.Close()
-	})
-	err := srv.Serve(ln)
-	// Serve returns as soon as the listener is closed, before srv.Close
-	// has finished waiting for it: return only when that goroutine has,
-	// so whoever waits for serveHTTP has waited for all of it.
-	if !stop() {
-		<-closed
-	}
-	if !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return httpx.Serve(ctx, &http.Server{Handler: h}, ln)
 }
 
 func fail(w http.ResponseWriter, status int, code string, err error) {
@@ -658,15 +643,18 @@ func (d *Daemon) localChange(v *object.Version) Change {
 
 // ObjectView is a stored object as `warren get` shows it.
 type ObjectView struct {
-	Object  object.Object `json:"object"`
-	Digest  string        `json:"digest,omitempty"`
-	Signer  string        `json:"signer,omitempty"`
-	Seq     uint64        `json:"seq,omitempty"`
-	Staged  bool          `json:"staged,omitempty"`
-	Request bool          `json:"request,omitempty"`
+	Object object.Object `json:"object"`
+	Digest string        `json:"digest,omitempty"`
+	Signer string        `json:"signer,omitempty"`
+	Seq    uint64        `json:"seq,omitempty"`
+	// Generation is the generation this node committed the object at, when
+	// this version is the committed one (not for a request or a staged object).
+	Generation uint64 `json:"generation,omitempty"`
+	Staged     bool   `json:"staged,omitempty"`
+	Request    bool   `json:"request,omitempty"`
 	// Local is set for this node's own objects that its operator applied
 	// (staged, or committed by this node with no other author, request or
-	// bundle: locallyApplied). `warren add` changes only those.
+	// bundle: locallyApplied). `warren node add` changes only those.
 	Local bool `json:"local,omitempty"`
 }
 
@@ -720,7 +708,14 @@ func (d *Daemon) Objects(kind, name, node string) ([]ObjectView, error) {
 		// Local: this node's own committed object or wish, in its scope, as
 		// its operator applied it; never a request it sent to another node.
 		local := (role == object.RoleCommitted || role == object.RoleWish) && v.Object.Metadata.Scope == self && locallyApplied(v, self)
-		out = append(out, ObjectView{Object: v.Object, Digest: row.Digest, Signer: row.Signer, Seq: row.Seq, Request: role == object.RoleRequest,
+		var gen uint64
+		if role == object.RoleCommitted || role == object.RoleWish {
+			id := object.Identity{Kind: v.Object.Kind, Scope: v.Object.Metadata.Scope, Name: v.Object.Metadata.Name}
+			if c, err := d.node.Store().Committed(id.Key()); err == nil && c.Digest == row.Digest {
+				gen = c.Gen
+			}
+		}
+		out = append(out, ObjectView{Object: v.Object, Digest: row.Digest, Signer: row.Signer, Seq: row.Seq, Generation: gen, Request: role == object.RoleRequest,
 			Local: local})
 	}
 	slices.SortFunc(out, func(a, b ObjectView) int {

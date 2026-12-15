@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/warren-mesh/warren-mesh/sdk/selector"
+	"github.com/warren-mesh/warren-mesh/sdk/go/selector"
 )
 
 // kindDef describes one kind: where it lives, whether it is a wish or a
@@ -499,6 +499,8 @@ type storeAccessSpec struct {
 	Write    []string `json:"write,omitempty"`
 	Apply    bool     `json:"apply,omitempty"`
 	Children bool     `json:"children,omitempty"`
+	Keys     bool     `json:"keys,omitempty"`
+	Secrets  bool     `json:"secrets,omitempty"`
 }
 
 func checkStoreAccess(o *Object, s *storeAccessSpec) error {

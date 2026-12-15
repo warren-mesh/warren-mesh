@@ -109,6 +109,15 @@ func (e *Engine) SetDirectChannel(f func(key string) bool) {
 	e.mu.Unlock()
 }
 
+// SetGuardExplainer tells the engine how to say what a guard that missed its
+// ready deadline was waiting for; the text goes after the reason. The function
+// runs under the engine's lock and must not call into the engine.
+func (e *Engine) SetGuardExplainer(f func(*store.Guard) string) {
+	e.mu.Lock()
+	e.explain = f
+	e.mu.Unlock()
+}
+
 func (e *Engine) hasDirect(key string) bool {
 	return e.direct != nil && e.direct(key)
 }
@@ -297,7 +306,13 @@ func (e *Engine) checkGuards() error {
 		case !g.Open():
 			delete(e.guardClocks, attempt)
 		case !c.isReady && now-c.committed >= ready:
-			if err := e.rollbackGuard(g, "ready deadline passed"); err != nil {
+			reason := "ready deadline passed"
+			if e.explain != nil {
+				if why := e.explain(g); why != "" {
+					reason += ": " + why
+				}
+			}
+			if err := e.rollbackGuard(g, reason); err != nil {
 				return err
 			}
 		case c.isReady && now-c.ready >= time.Duration(g.Window):

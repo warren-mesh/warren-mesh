@@ -23,13 +23,13 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/bundle"
 	"github.com/warren-mesh/warren-mesh/internal/burrowproof"
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
 	"github.com/warren-mesh/warren-mesh/internal/linkapi"
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/preset"
 	"github.com/warren-mesh/warren-mesh/internal/termsafe"
-	"github.com/warren-mesh/warren-mesh/sdk/link/bootstrap"
-	"github.com/warren-mesh/warren-mesh/sdk/version"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/link/bootstrap"
+	"github.com/warren-mesh/warren-mesh/sdk/go/version"
 )
 
 type burrowFlags struct {
@@ -39,6 +39,9 @@ type burrowFlags struct {
 	ViaConfig          string
 	Trust              []string
 	Unmanaged, Restart bool
+	// LinkConfigs replace the config of the named Links on the target, as
+	// install's --link-config does for this node.
+	LinkConfigs map[string]json.RawMessage
 }
 
 // burrowAttempt is the durable record of a burrow of one target. Key is
@@ -58,6 +61,11 @@ type redemption struct {
 	Found, Up, Active, Expired, Sponsored bool
 }
 
+// burrowInstallArgs is the command a burrow runs on the target: the target's
+// own binary, from the preset, installs and joins. A test pins it to the
+// command table.
+var burrowInstallArgs = []string{"node", "install"}
+
 func burrow(ctx context.Context, c *client, opt daemon.InstallOptions, target string, f burrowFlags) error {
 	if err := (&bootstrap.Probe{Target: target}).Validate(); err != nil {
 		return err
@@ -69,7 +77,7 @@ func burrow(ctx context.Context, c *client, opt daemon.InstallOptions, target st
 		return errors.New("--node expects a valid node name")
 	}
 	var status daemon.Status
-	if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &status); err != nil {
+	if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &status); err != nil { // output:ok reads the answer for its own logic and prints none of it
 		return err
 	}
 	if status.Mesh == "" || status.State != "active" {
@@ -138,7 +146,7 @@ func burrow(ctx context.Context, c *client, opt daemon.InstallOptions, target st
 		return err
 	}
 	var nodes struct{ Objects []daemon.ObjectView }
-	if err := c.call(ctx, http.MethodGet, "/v1/control/objects?kind=Node", nil, &nodes); err != nil {
+	if err := c.call(ctx, http.MethodGet, "/v1/control/objects?kind=Node", nil, &nodes); err != nil { // output:ok reads the answer for its own logic and prints none of it
 		return err
 	}
 	for _, n := range nodes.Objects {
@@ -216,6 +224,11 @@ func burrow(ctx context.Context, c *client, opt daemon.InstallOptions, target st
 	if err != nil {
 		return err
 	}
+	configArgs, err := targetLinkConfigs(p.Manifest, f.LinkConfigs, dir, add)
+	if err != nil {
+		return err
+	}
+	linkArgs = append(linkArgs, configArgs...)
 	if !exists {
 		token, err := newBurrowToken()
 		if err != nil {
@@ -243,8 +256,9 @@ func burrow(ctx context.Context, c *client, opt daemon.InstallOptions, target st
 	secretHash, _ := fsutil.SHA256Reader(bytes.NewReader(secret))
 	run.Files = append(run.Files, bootstrap.File{Path: "invite", SHA256: secretHash, Mode: 0600})
 	sources["invite"] = bootstrap.Source{Data: secret}
-	run.Command = []string{preset.Binary(p.Manifest.Header.Core, targetPlatform), "install", "--mesh", opt.Mesh,
-		"--preset", "./" + bundle.ManifestName, "--artifacts", ".", "--sha256", sum, "--trust-key", p.Signer.String(), "--join-file", "-"}
+	run.Command = append([]string{preset.Binary(p.Manifest.Header.Core, targetPlatform)}, burrowInstallArgs...)
+	run.Command = append(run.Command, "--mesh", opt.Mesh,
+		"--preset", "./"+bundle.ManifestName, "--artifacts", ".", "--sha256", sum, "--trust-key", p.Signer.String(), "--join-file", "-")
 	run.Command = append(run.Command, linkArgs...)
 	if f.Node != "" {
 		run.Command = append(run.Command, "--node", f.Node)
@@ -322,7 +336,7 @@ func awaitBurrow(ctx context.Context, c *client, path string, attempt *burrowAtt
 		}
 		if key != "" {
 			var now daemon.Status
-			if err := c.call(wait, http.MethodGet, "/v1/control/status", nil, &now); err != nil {
+			if err := c.call(wait, http.MethodGet, "/v1/control/status", nil, &now); err != nil { // output:ok reads the answer for its own logic and prints none of it
 				return err
 			}
 			if peerUp(now, key) {
@@ -350,7 +364,7 @@ func awaitBurrow(ctx context.Context, c *client, path string, attempt *burrowAtt
 // that use them. A Link the target's preset lacks cannot take one.
 func sponsorLinkShared(ctx context.Context, c *client, m *bundle.Manifest, dir string, add func(name, path string, mode int64) error) ([]string, error) {
 	var links struct{ Objects []daemon.ObjectView }
-	if err := c.call(ctx, http.MethodGet, "/v1/control/objects?kind=Link", nil, &links); err != nil {
+	if err := c.call(ctx, http.MethodGet, "/v1/control/objects?kind=Link", nil, &links); err != nil { // output:ok reads the answer for its own logic and prints none of it
 		return nil, err
 	}
 	have := map[string]bool{}
@@ -385,6 +399,40 @@ func sponsorLinkShared(ctx context.Context, c *client, m *bundle.Manifest, dir s
 			return nil, err
 		}
 		args = append(args, "--link-shared", name+"=./"+file)
+	}
+	return args, nil
+}
+
+// targetLinkConfigs writes each --link-config section into dir, adds it to
+// the upload as link-config-N.json and returns the installer arguments that
+// use them, in the order of the Link names. A Link the target's preset lacks
+// is refused here, before anything is sent.
+func targetLinkConfigs(m *bundle.Manifest, configs map[string]json.RawMessage, dir string, add func(name, path string, mode int64) error) ([]string, error) {
+	have := map[string]bool{}
+	for _, o := range m.Objects {
+		if o.Kind == object.KindLink {
+			have[o.Metadata.Name] = true
+		}
+	}
+	names := make([]string, 0, len(configs))
+	for name := range configs {
+		if !have[name] {
+			return nil, fmt.Errorf("--link-config names Link %q, which the target's preset does not have", name)
+		}
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var args []string
+	for i, name := range names {
+		file := fmt.Sprintf("link-config-%d.json", i)
+		path := filepath.Join(dir, file)
+		if err := fsutil.WriteAtomic(path, configs[name], 0600); err != nil {
+			return nil, err
+		}
+		if err := add(file, path, 0600); err != nil {
+			return nil, err
+		}
+		args = append(args, "--link-config", name+"=./"+file)
 	}
 	return args, nil
 }
@@ -736,7 +784,7 @@ func temporaryLink(ctx context.Context, runtime, exe, configFile string) (string
 
 func burrowTicket(ctx context.Context, c *client, token, link, node string, finish bool) (redemption, error) {
 	var red redemption
-	err := c.call(ctx, http.MethodPost, "/v1/control/burrow-invite", map[string]any{"token": token, "link": link, "node": node, "finish": finish}, &red)
+	err := c.call(ctx, http.MethodPost, "/v1/control/burrow-invite", map[string]any{"token": token, "link": link, "node": node, "finish": finish}, &red) // output:ok reads the answer for its own logic and prints none of it
 	return red, err
 }
 
@@ -782,7 +830,7 @@ func settleBurrow(ctx context.Context, c *client, key string, unmanaged bool) er
 	var last error
 	for {
 		var status daemon.Status
-		if err := c.call(wait, http.MethodGet, "/v1/control/status", nil, &status); err != nil {
+		if err := c.call(wait, http.MethodGet, "/v1/control/status", nil, &status); err != nil { // output:ok the status goes to confirmBurrow, which prints the peer's name through termOut, cleaned
 			return settleFailure(ctx, wait, err, last)
 		}
 		err := confirmBurrow(wait, c, status, key, unmanaged)
@@ -827,7 +875,7 @@ func confirmBurrow(ctx context.Context, c *client, status daemon.Status, key str
 		}
 		if !unmanaged {
 			var remote daemon.Status
-			if err := c.call(ctx, http.MethodGet, "/v1/control/manage/status?node="+url.QueryEscape(key), nil, &remote); err != nil {
+			if err := c.call(ctx, http.MethodGet, "/v1/control/manage/status?node="+url.QueryEscape(key), nil, &remote); err != nil { // output:ok reads the answer for its own logic and prints none of it
 				// The target answers not granted until it commits the policy
 				// that carries the grant, which its daemon retries: wait for it.
 				return fmt.Errorf("target joined, but its management grant is unavailable: %w (%w)", err, errBurrowSettling)

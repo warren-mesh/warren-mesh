@@ -10,14 +10,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
 
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
 	"github.com/warren-mesh/warren-mesh/internal/object"
-	"github.com/warren-mesh/warren-mesh/internal/termsafe"
-	"github.com/warren-mesh/warren-mesh/sdk/selector"
+	"github.com/warren-mesh/warren-mesh/sdk/go/selector"
 )
 
 // readManifests reads the YAML documents of a file ("-": stdin) as
@@ -26,7 +26,7 @@ import (
 // Two shorthands are expanded before anything is signed: a
 // Service whose spec carries `path` (with `args`, `env`, `workdir`) stands
 // for a Program of the same name plus the Service, and, when exe is given
-// (`warren add <binary>`), a Program without `path` runs that binary and a
+// (`warren node add <binary>`), a Program without `path` runs that binary and a
 // Service without `program` gets a Program of its own name running it.
 func readManifests(path, exe string) ([]daemon.Manifest, error) {
 	var b []byte
@@ -42,11 +42,23 @@ func readManifests(path, exe string) ([]daemon.Manifest, error) {
 	dec := yaml.NewDecoder(bytes.NewReader(b))
 	var out []daemon.Manifest
 	for i := 1; ; i++ {
-		var doc any
-		if err := dec.Decode(&doc); errors.Is(err, io.EOF) {
+		var node yaml.Node
+		if err := dec.Decode(&node); errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		// yaml.v3's own checks (duplicate keys, alias bombs, anchors that
+		// hold themselves) run when a node is decoded into a value, not when
+		// it is only parsed, so decode it once before reading it by hand.
+		var check any
+		if err := node.Decode(&check); err != nil {
+			return nil, fmt.Errorf("%s: document %d: %w", path, i, err)
+		}
+		budget := object.MaxPayload
+		doc, err := yamlToJSON(&node, 0, &budget)
+		if err != nil {
+			return nil, fmt.Errorf("%s: document %d: %w", path, i, err)
 		}
 		if doc == nil {
 			continue
@@ -128,22 +140,6 @@ func expand(in []daemon.Manifest, exe string) ([]daemon.Manifest, error) {
 	return out, nil
 }
 
-// toYAML renders a JSON object as a YAML document for the terminal. YAML
-// writes bidi and some other format characters as they are, and objects
-// may come from another node, so the text is cleaned of control and format
-// characters.
-func toYAML(raw json.RawMessage) ([]byte, error) {
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil, err
-	}
-	b, err := yaml.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	return []byte(termsafe.Clean(string(b))), nil
-}
-
 func warnSelectors(manifests []daemon.Manifest) {
 	for _, m := range manifests {
 		var spec struct {
@@ -182,7 +178,7 @@ func warnSelectors(manifests []daemon.Manifest) {
 	}
 }
 
-// templatePath is the `warren add` template beside a binary:
+// templatePath is the `warren node add` template beside a binary:
 // <binary>.warren.yaml, with a Windows .exe left out, so warren-update.exe
 // and warren-update share warren-update.warren.yaml.
 func templatePath(binary string) string {
@@ -192,7 +188,7 @@ func templatePath(binary string) string {
 	return binary + ".warren.yaml"
 }
 
-// mergeWithExisting is how `warren add` treats a template's objects that
+// mergeWithExisting is how `warren node add` treats a template's objects that
 // already exist in its scope (node "" is this node; with --node, the
 // objects the target committed, as this node has them). An existing object
 // is "ours" when this side applied it: locally, the daemon's `local` (staged,
@@ -225,7 +221,7 @@ func mergeWithExisting(ctx context.Context, c *client, node, template string, ob
 		var st struct {
 			Key string `json:"key"`
 		}
-		if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &st); err != nil {
+		if err := c.call(ctx, http.MethodGet, "/v1/control/status", nil, &st); err != nil { // output:ok reads the answer for its own logic and prints none of it
 			return nil, err
 		}
 		self = st.Key
@@ -256,7 +252,7 @@ func mergeWithExisting(ctx context.Context, c *client, node, template string, ob
 		}
 		id := m.Kind + "/" + m.Metadata.Name
 		if !e.ours(node, self) {
-			fmt.Fprintf(notes, "warren add: left %s alone: it was written by %s\n", id, e.author(node, self))
+			fmt.Fprintf(notes, "warren node add: left %s alone: it was written by %s\n", id, e.author(node, self))
 			continue
 		}
 		spec := map[string]json.RawMessage{}
@@ -270,7 +266,7 @@ func mergeWithExisting(ctx context.Context, c *client, node, template string, ob
 			existing = map[string]json.RawMessage{}
 		}
 		keepMeta := true
-		edit := fmt.Sprintf("warren add: kept %s as the node has it; to take the template's, edit it: warren get %s %s -o manifest%s > f; edit f; warren apply -f f%s\n",
+		edit := fmt.Sprintf("warren node add: kept %s as the node has it; to take the template's, edit it: warren get %s %s -o manifest%s > f; edit f; warren apply -f f%s\n",
 			id, m.Kind, m.Metadata.Name, scope, scope)
 		group, _ := object.Group(m.Kind)
 		switch {
@@ -281,7 +277,7 @@ func mergeWithExisting(ctx context.Context, c *client, node, template string, ob
 				delete(spec, "enabled")
 			}
 			if !sameSpec(existing, spec) {
-				fmt.Fprintf(notes, "warren add: updated %s from the template\n", id)
+				fmt.Fprintf(notes, "warren node add: updated %s from the template\n", id)
 			}
 		case group == object.GroupPlugin:
 			var was, now string
@@ -295,7 +291,7 @@ func mergeWithExisting(ctx context.Context, c *client, node, template string, ob
 				break
 			}
 			keepMeta = false
-			fmt.Fprintf(notes, "warren add: %s was filled by program %q and is now filled by %q; its spec is reset to the template's\n",
+			fmt.Fprintf(notes, "warren node add: %s was filled by program %q and is now filled by %q; its spec is reset to the template's\n",
 				id, was, now)
 		default:
 			if !sameSpec(existing, spec) {
@@ -378,7 +374,7 @@ func existingObject(ctx context.Context, c *client, node, kind, name string) (*e
 	var res struct {
 		Objects []existing `json:"objects"`
 	}
-	if err := c.call(ctx, http.MethodGet, "/v1/control/objects?"+q.Encode(), nil, &res); err != nil {
+	if err := c.call(ctx, http.MethodGet, "/v1/control/objects?"+q.Encode(), nil, &res); err != nil { // output:ok reads the answer for its own logic and prints none of it
 		return nil, err
 	}
 	if len(res.Objects) == 0 {
@@ -410,9 +406,8 @@ func compactJSON(v any) (json.RawMessage, error) {
 // sameSpec compares two specs as JSON values.
 func sameSpec(a, b map[string]json.RawMessage) bool {
 	norm := func(m map[string]json.RawMessage) string {
-		var v any
 		raw, _ := json.Marshal(m)
-		_ = json.Unmarshal(raw, &v)
+		v, _ := decodeJSON(raw) // numbers as written
 		out, _ := json.Marshal(v)
 		return string(out)
 	}
@@ -454,12 +449,16 @@ func manifestOf(raw json.RawMessage) (map[string]any, error) {
 // "*" lists every signer's objects for get and names no node to change.
 func checkTargetNode(cmd, node string) error {
 	if node == "*" {
-		return fmt.Errorf("%s changes one node: --node takes a member's name or key, not \"*\"", cmd)
+		what := "changes one node"
+		if cmd == "describe" {
+			what = "reads one node's copy"
+		}
+		return fmt.Errorf("%s %s: --node takes a member's name or key, not \"*\"", cmd, what)
 	}
 	return nil
 }
 
-// runAdd is `warren add`: it reads the template beside exe, merges it with
+// runAdd is `warren node add`: it reads the template beside exe, merges it with
 // what the node has (mergeWithExisting, notes on stderr) and applies the
 // rest, printing each change on stdout.
 func runAdd(ctx context.Context, c *client, node, exe string, stdout, stderr io.Writer) error {
@@ -471,25 +470,164 @@ func runAdd(ctx context.Context, c *client, node, exe string, stdout, stderr io.
 		return err
 	}
 	if len(objs) == 0 {
-		fmt.Fprintln(stderr, "warren add: nothing to apply")
+		fmt.Fprintln(stderr, "warren node add: nothing to apply")
 		return nil
 	}
 	warnSelectors(objs)
-	var res struct {
-		Changes []struct {
-			Kind, Name, Outcome, Reason string
-			Generation                  uint64
-		}
-		Stopped string
-	}
-	if err := c.call(ctx, http.MethodPost, "/v1/control/apply", map[string]any{"node": node, "objects": objs}, &res); err != nil {
+	var res changesResponse
+	if err := c.call(ctx, http.MethodPost, "/v1/control/apply", map[string]any{"node": node, "objects": objs}, &res); err != nil { // output:ok prints each change line of the answer through changeLine and the cleaned writer it is given
 		return err
 	}
 	for _, ch := range res.Changes {
 		fmt.Fprintln(stdout, changeLine(ch.Kind, ch.Name, ch.Outcome, ch.Reason, ch.Generation))
 	}
-	if res.Stopped != "" {
-		return fmt.Errorf("stopped: %s", res.Stopped)
+	return changesError(res)
+}
+
+// jsonNumber is what JSON accepts as a number, and so what a manifest may
+// hold as one: no leading +, no hex, octal or underscores, no .inf or .nan.
+var jsonNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
+
+// yamlToJSON reads a YAML node as a JSON value. A number is kept exactly as
+// it was written (9007199254740993.0 stays so, an integer past 64 bits stays
+// whole), and anything that is not a JSON number (.inf, 0x1F, +1, 1_000) is
+// refused rather than turned into some other value. Aliases and merge keys
+// are followed, and the JSON it adds up to may not pass about budget bytes
+// (counted as it is emitted, so an alias that repeats a large scalar cannot
+// blow up into something no object may be). The count is of the text as
+// written; json.Marshal writes <, > and & and control characters as six byte
+// escapes, so the JSON can reach about six times the budget, still a bound.
+func yamlToJSON(n *yaml.Node, depth int, budget *int) (any, error) {
+	if depth > 64 {
+		return nil, errors.New("too deeply nested")
 	}
-	return nil
+	spend := func(n int) error {
+		if *budget -= n; *budget < 0 {
+			return fmt.Errorf("the document is too large: it is more than %d bytes of JSON once aliases are followed", object.MaxPayload)
+		}
+		return nil
+	}
+	// Only the core schema's tags: a custom tag would be dropped, and
+	// !!binary decoded, without a word.
+	switch n.Kind {
+	case yaml.MappingNode:
+		if t := n.ShortTag(); t != "!!map" {
+			return nil, fmt.Errorf("line %d: the tag %s is not accepted", n.Line, t)
+		}
+	case yaml.SequenceNode:
+		if t := n.ShortTag(); t != "!!seq" {
+			return nil, fmt.Errorf("line %d: the tag %s is not accepted", n.Line, t)
+		}
+	}
+	switch n.Kind {
+	case yaml.DocumentNode:
+		if len(n.Content) == 0 {
+			return nil, nil
+		}
+		return yamlToJSON(n.Content[0], depth+1, budget)
+	case yaml.AliasNode:
+		return yamlToJSON(n.Alias, depth+1, budget)
+	case yaml.SequenceNode:
+		if err := spend(2 + len(n.Content)); err != nil {
+			return nil, err
+		}
+		out := make([]any, 0, len(n.Content))
+		for _, c := range n.Content {
+			v, err := yamlToJSON(c, depth+1, budget)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		return out, nil
+	case yaml.MappingNode:
+		if err := spend(2); err != nil {
+			return nil, err
+		}
+		out := map[string]any{}
+		var merges []*yaml.Node
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
+			if k.Kind == yaml.ScalarNode && k.Value == "<<" && k.ShortTag() == "!!merge" {
+				merges = append(merges, v)
+				continue
+			}
+			if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!str" {
+				return nil, fmt.Errorf("line %d: a key must be a string", k.Line)
+			}
+			if err := spend(len(k.Value) + 4); err != nil {
+				return nil, err
+			}
+			val, err := yamlToJSON(v, depth+1, budget)
+			if err != nil {
+				return nil, err
+			}
+			out[k.Value] = val
+		}
+		// Merged mappings fill in what the mapping itself does not say.
+		for _, m := range merges {
+			for m.Kind == yaml.AliasNode {
+				m = m.Alias
+			}
+			srcs := []*yaml.Node{m}
+			if m.Kind == yaml.SequenceNode {
+				srcs = m.Content
+			}
+			for _, src := range srcs {
+				v, err := yamlToJSON(src, depth+1, budget)
+				if err != nil {
+					return nil, err
+				}
+				mm, ok := v.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("line %d: a merge takes mappings", src.Line)
+				}
+				for k, val := range mm {
+					if _, set := out[k]; !set {
+						out[k] = val
+					}
+				}
+			}
+		}
+		return out, nil
+	case yaml.ScalarNode:
+		// A number is written as it is, a bool and null are short; only a
+		// string is quoted.
+		cost := len(n.Value) + 2
+		switch n.ShortTag() {
+		case "!!int", "!!float":
+			cost = len(n.Value)
+		case "!!bool":
+			cost = 5
+		case "!!null":
+			cost = 4
+		}
+		if err := spend(cost); err != nil {
+			return nil, err
+		}
+		switch n.ShortTag() {
+		case "!!int", "!!float":
+			if !jsonNumber.MatchString(n.Value) {
+				return nil, fmt.Errorf("line %d: %q is not a number JSON can say", n.Line, n.Value)
+			}
+			return json.Number(n.Value), nil
+		case "!!null":
+			return nil, nil
+		case "!!str", "!!timestamp", "!!merge":
+			// A timestamp is the text as written, not a time rewritten.
+			if plainNumber(n) {
+				return json.Number(n.Value), nil
+			}
+			return n.Value, nil
+		case "!!bool":
+			if n.Value == "true" || n.Value == "True" || n.Value == "TRUE" {
+				return true, nil
+			}
+			if n.Value == "false" || n.Value == "False" || n.Value == "FALSE" {
+				return false, nil
+			}
+		}
+		return nil, fmt.Errorf("line %d: %s is not a JSON value", n.Line, n.ShortTag())
+	}
+	return nil, fmt.Errorf("line %d: unsupported YAML", n.Line)
 }

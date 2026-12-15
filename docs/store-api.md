@@ -5,7 +5,7 @@ A program with a committed `plugin.warren/v1` StoreAccess role connects to
 socket with the role's uid and checks the current grant for every operation.
 Requests use JSON and errors carry `X-Warren-Error`. The OpenAPI document,
 [store.yaml](openapi/store.yaml), describes the request and response shapes.
-The Go client is [sdk/store](../sdk/store). An unknown path is `404 unknown`.
+The Go client is [sdk/go/store](../sdk/go/store). An unknown path is `404 unknown`.
 
 ```yaml
 apiVersion: plugin.warren/v1
@@ -16,14 +16,22 @@ spec:
   read: [Child, ServiceName, Status]
   write: [Status]
   children: true
+  keys: true
+  secrets: true
 ```
 
 ## Read and watch
 
-`GET /v1/store/objects?kind=&scope=&since=` returns a snapshot of the
+`GET /v1/store/objects?kind=&scope=&name=&since=` returns a snapshot of the
 listed kinds the role can read. The `kind` and full key `scope` filters
-further narrow that grant. The view includes live, valid mesh wishes and
-facts, and this node's committed objects. A request to change an object,
+further narrow that grant, as does `name=<exact object name>`, which may be
+repeated up to 8 times (an object is kept if its name is any of them; more
+than 8, or a name that is empty, over 128 bytes or has a character outside
+`a-z0-9.-`, is `400 bad-request`). The sorted names are part of the cursor's
+version, so a cursor from one filter is not taken for another's. A watch
+with a name filter answers only when a matching object changes; Warren
+still rescans on every store change, the saving is in answers and client
+work. The view includes live, valid mesh wishes and facts, and this node's committed objects. A request to change an object,
 another node's committed workload, a tombstone, and a staged object are
 outside the view.
 
@@ -38,6 +46,89 @@ that have left the view.
 seconds for the visible snapshot to change. A change to an object outside
 the view leaves the cursor unchanged. Revoking the role ends an outstanding
 watch and denies access through connections using its old uid.
+
+## Who am I
+
+`GET /v1/store/self` answers
+`{"mesh":"<32-character mesh id>","node":"ed25519:<...>","program":"<name>","state":"active"}`
+for any committed role. The mesh id is the mesh's global id, never the local
+install name. `state` is `leaving` once the node has begun to leave.
+
+## Derived keys
+
+A role with `keys: true` may ask for a key derived from the node key.
+`POST /v1/store/keys/derive` takes `{"purpose":"wireguard"}` (1 to 64 bytes
+of `[a-z0-9.-]`, starting with a letter) and answers
+`{"purpose":"wireguard","key":"<base64url, no padding, 32 bytes>"}`. The key
+is HKDF-SHA256 over the node key's ed25519 seed (salt
+`warren-program-key/v1`; info the length-prefixed mesh id, program name and
+purpose), so it differs by mesh, program and purpose, and is the same every
+time: nothing is stored, and a reinstall, a reboot or a database rollback
+keeps it. Renaming a Program changes its keys. The program is the one behind
+the socket, never a request value; that separates sockets, not processes, as
+any process of the user can connect to any `store.sock`. Warren never returns
+the node key or anything it can be recovered from, and never logs a derived
+key. A role without `keys: true` is `403 refused`; `503 not-available` means
+no node key is loaded. The Go client has `Self` and `DeriveKey`.
+The WireGuard link (`warren-link-wireguard-netstack`) is the first user: it
+derives its private key with purpose `wireguard` (clamped as Curve25519
+requires), reads and watches Statuses named `x.wireguard-netstack.endpoint`
+with the `name` filter, and writes that one Status of its own. Its StoreAccess
+role is `read: [Status]`, `write: [Status]`, `keys: true`.
+
+## Secrets of its own
+
+A role with `secrets: true` may keep random key material that Warren stores
+with its durability (journal, fsync, snapshots) instead of a plain file.
+
+- `PUT /v1/store/secrets/<name>` takes `{"values":{"<value>":"<base64url>"}}`:
+  value names as in [secrets.md](secrets.md), at most 16 values and 64 KiB of
+  raw bytes in all (more, or a Secret that would not fit the 256 KiB object
+  limit, is `400 bad-request`). `<name>` is lower case letters and digits
+  only, no hyphen, else `400 bad-request`. Warren creates or replaces the
+  Secret `x-<program>-<name>`, which must be a DNS label of at most 63 bytes
+  (else `400 bad-request`), under a new epoch, and answers `{"name","epoch"}`. It has
+  scope this node, `nodes` this node alone, `programs` the program behind the
+  socket, and the annotation `warren/by: local:<program>`.
+- `GET /v1/store/secrets/<name>` answers `{"epoch","values"}`, for a Secret
+  of the program's own only; any other is `404 no-target`.
+- `DELETE /v1/store/secrets/<name>` tombstones it.
+
+Because `<name>` has no hyphen, the last hyphen of `x-<program>-<name>` is the
+separator and the name is one to one: program `a` with `bc` is `x-a-bc`, and
+program `a-b` with `c` is `x-a-b-c`; two programs never share a Secret. A Secret
+of that name without the annotation (an operator can make the name) is
+`403 refused` on `PUT` and `DELETE` and nothing changes, and `404 no-target` on
+`GET`, so a program can tell that the name is taken only by the `403`. An
+operator cannot widen a program-made Secret's `nodes` or `programs` (it is
+refused); revealing it, replacing its values and deleting it work as for any
+Secret. A role without `secrets: true` is `403 refused`.
+
+The Secret syncs like any other, as ciphertext only: it is a mesh-wide
+object on every member and counts against this node's per-signer quota (2000
+live versions and 8 MiB), and every `PUT` makes a version. It is sealed to this
+node's key, so a node that is given a new key cannot open it, and a database
+rollback or a snapshot restore brings back the older epoch. Warren
+tombstones the Secrets of a Program that is gone (no Program or
+ExternalProgram of that name, committed or staged) when its next sweep runs; a
+Program of that name added again before then finds the Secret and may read and
+replace it. The Secret is left out of
+this node's Leave inventory, so it lapses when the node leaves. While the node
+is leaving, `PUT`, `DELETE` and `GET` are all refused. The Go client has
+`PutSecret`, `GetSecret` and `DeleteSecret`.
+
+## While the node is leaving
+
+From the moment the node has begun to leave (its departure is set) until
+Warren wipes the mesh and stops its programs, every read keeps answering
+from the node's own view: `objects`, `watch`, `self` (with `state:
+"leaving"`), `keys/derive` and `GET /v1/store/artifacts/...`. Every write
+is `403 refused`: Status and Child writes, `apply`, the artifact upload and
+the Secret `PUT` and `DELETE`. So is the Secret `GET`: Secret values are not
+served while leaving.
+A link plugin that restarts in that window can rebuild its peers and routes,
+so the Leave gets out. After a restored backup taken after the Leave (the
+node's key has left and there is no departure) everything is `403 refused`.
 
 ## Publish Status
 

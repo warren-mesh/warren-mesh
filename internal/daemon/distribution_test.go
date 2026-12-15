@@ -21,8 +21,8 @@ import (
 	"github.com/warren-mesh/warren-mesh/internal/object"
 	"github.com/warren-mesh/warren-mesh/internal/receive"
 	"github.com/warren-mesh/warren-mesh/internal/store"
-	"github.com/warren-mesh/warren-mesh/internal/testwait"
-	"github.com/warren-mesh/warren-mesh/sdk/version"
+	"github.com/warren-mesh/warren-mesh/sdk/go/testkit/testwait"
+	"github.com/warren-mesh/warren-mesh/sdk/go/version"
 )
 
 // Refusals of Distributions: each must leave the node's committed state as

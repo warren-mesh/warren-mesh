@@ -1,4 +1,4 @@
-// Command warren is the Warren node (`warren run`) and its operator CLI.
+// Command warren is the Warren node (`warren node run`) and its operator CLI.
 package main
 
 import (
@@ -21,65 +21,79 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/warren-mesh/warren-mesh/internal/artifact"
 	"github.com/warren-mesh/warren-mesh/internal/bundle"
 	"github.com/warren-mesh/warren-mesh/internal/daemon"
-	"github.com/warren-mesh/warren-mesh/internal/fsutil"
-	"github.com/warren-mesh/warren-mesh/internal/handover"
 	"github.com/warren-mesh/warren-mesh/internal/object"
-	"github.com/warren-mesh/warren-mesh/internal/platform"
 	"github.com/warren-mesh/warren-mesh/internal/store"
 	"github.com/warren-mesh/warren-mesh/internal/termsafe"
-	"github.com/warren-mesh/warren-mesh/internal/upgrade"
-	"github.com/warren-mesh/warren-mesh/sdk/supervisor"
-	"github.com/warren-mesh/warren-mesh/sdk/version"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/fsutil"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/handover"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/platform"
+	"github.com/warren-mesh/warren-mesh/sdk/go/lib/upgrade"
+	"github.com/warren-mesh/warren-mesh/sdk/go/supervisor"
 )
 
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage: warren <command> [flags]
 
-  run                          run the node
-  install [--preset name|file|URL | --bundle file] [--supervisor name|path]
+  node run                     run the node
+  node install [--preset name|file|URL | --bundle file] [--supervisor name|path]
           [--join-file file | --join link:address] [--grant key | --unmanaged]
           [--node name] [--artifacts dir] [--trust-key key] [--sha256 hex]
           [--link-shared <link>=<file>]... [--link-config <link>=<file>]...
           [--print]            print the supervisor's boot entry instead of installing
-  burrow <target> [--via link | --via /abs/plugin [--via-config file]] [--link link]
+  node burrow <target> [--via link | --via /abs/plugin [--via-config file]] [--link link]
           [--preset name|file|URL] [--node name] [--unmanaged] [--artifacts dir]
-          [--trust-key key] [--sha256 hex]
+          [--trust-key key] [--sha256 hex] [--link-config <link>=<file>]...
           [--restart]          drop this target's recorded attempt and its invite, start over
-  db rollback [--to snapshot] [--previous]
-  logs [program] [--node name] [--instance iN] [--since time] [--tail n] [-f]
-  check-upgrade --db <copy>     dry-run a Warren database upgrade
-  journal-info                  print the journal format this binary writes
-  init [--node name]           start a new mesh with this node
-  invite [--node name] [--ttl 15m] [--link name] [--out file]
+  node db rollback [--to snapshot] [--previous]
+  logs [program | kind/name] [--node name] [--instance iN] [--since time] [--tail n] [-f]
+  node check-upgrade --db <copy>
+                               dry-run a Warren database upgrade
+  node journal-info            print the journal format this binary writes
+  mesh init [--node name]      start a new mesh with this node
+  mesh invite [--node name] [--ttl 15m] [--link name] [--out file]
                                print (or write) a one-time code for a new node; without
                                --link, through the only link that is up and has an address
-  join [--join-file file] [--node name]    join a mesh (with a code, or through admission plugins)
+  mesh join [--join-file file] [--node name]
+                               join a mesh (with a code, or through admission plugins)
   status [--node name]         show node state, peers and clock offsets,
                                programs, objects whose deployer lost access
   members                      list the mesh's members
   peers                        list the other members with their local labels
   peers label <node> k=v...    set this node's own labels for a member (none: clear)
-  endorse <node> <claim>       endorse a label or ServiceName claim
-  endorse <node> <claim> revoke
+  mesh endorse <node> <claim>  endorse a label or ServiceName claim
+  mesh endorse <node> <claim> revoke
   apply -f <file> [--node n]   apply the objects in a YAML file ("-": stdin)
-  add <binary> [--node n]      apply the template beside a binary (<binary>.warren.yaml,
+  node add <binary> [--node n]
+                               apply the template beside a binary (<binary>.warren.yaml,
                                without .exe); existing objects someone else wrote are
                                left alone, and this side's keep what the node changed
                                (docs/link-api.md)
-  get [kind [name]] [--node n] [-o yaml|manifest]
-                               show objects (--node "*": every signer's); -o manifest
-                               prints them as apply -f takes them back
+  get [kind [name]] [--node n] [-o wide|json|yaml|name|manifest]
+                               show objects (--node "*": every signer's); a kind is
+                               written Program, program, programs or prog, and
+                               kind/name works too; -o manifest prints them as
+                               apply -f takes them back. peers and members are
+                               read-only views.
+  api-resources                list what get, describe, edit, apply, delete, logs, stop
+                               and start take: names, short names and verbs of each
+  describe <kind> <name> [--node n]
+                               a summary of one object: signer, columns, state, what
+                               refers to it and its spec (also: describe peer <name>)
+  edit <kind> <name> [--node n]
+                               open the object's manifest in $EDITOR (WARREN_EDITOR,
+                               VISUAL, EDITOR) and apply what is saved; unchanged is a
+                               no-op; a refusal opens it again with the reason on top
   delete <kind> <name> [--node n]
+  delete <kind>/<name>... [--node n]
   delete -f <file> [--node n]
   delete --by <key> [--node n] delete everything a key deployed
   delete Distribution <name> --orphan
                                delete a Distribution but keep what it owns
-  gc                           collect unreferenced bundles and artifacts now
+  node gc                      collect unreferenced bundles and artifacts now
   bundle <dir> [--out file] [--key file]
                                build a format 1 bundle from a directory (signed with
                                --key), check it and add it to the artifact store;
@@ -98,8 +112,8 @@ func usage(w io.Writer) {
   bundle verify [--trust-key k] [--name n --version v --platform p] <archive>
                                check a bundle archive's signature (<archive>.minisig)
                                and its contents
-  stop|start <program> [--node n]
-  rollout skip <rollout> <node>
+  stop|start <program | kind/name> [--node n]
+  mesh rollout skip <rollout> <node>
                                let a Rollout of this node continue past a node
                                whose health evidence is missing
   secret create <name> [--for <node>]... [--endorsed <claim>]... [--nodes <json>]
@@ -111,7 +125,7 @@ func usage(w io.Writer) {
                                decrypt a Secret this node created or was sealed;
                                with a value name, print that value raw (to a pipe;
                                to a terminal only with --raw)
-  uninstall --mesh M [--force] [--no-backup] [--dry-run]
+  node uninstall --mesh M [--force] [--no-backup] [--dry-run]
                                the inverse of install: the supervisor stops this mesh's
                                programs and Warren and removes its boot entry, then the
                                state, runtime directory and artifact refs of the mesh go,
@@ -124,15 +138,18 @@ func usage(w io.Writer) {
                                the node's private key) unless --no-backup. Refused while
                                this node is still a member of a mesh with other members,
                                which would keep a dead member:
-                               run "warren leave" first, or --force. Safe to repeat: a
+                               run "warren mesh leave" first, or --force. Safe to repeat: a
                                retry after a failure finishes the job. --dry-run prints
                                what would be stopped, archived and removed, and changes
                                nothing
-  leave                        leave the mesh: publish the departure and, once a
+  mesh leave                   leave the mesh: publish the departure and, once a
                                peer acknowledged it, stop every program and wipe
                                this node's key and state
-  clock reset                  set the clock floor to the wall time
+  node clock reset             set the clock floor to the wall time
   version
+
+Output: commands that show an answer print text, and take -o text|wide|json|yaml|name
+(also --output) and --no-headers. Scripts read -o json.
 
 With --node the change is sent to that member as signed requests, in order,
 and each waits for the member's decision.
@@ -141,7 +158,8 @@ Several meshes can run on one host: each has its own state, runtime directory,
 supervisor entry and link ports. Install the second with --mesh <name>; links
 that listen read their port from their Link's shared section, which
 --link-shared <link>=<file> sets at install (a file holding the object); this
-node's own Link values go in --link-config <link>=<file>.
+node's own Link values go in --link-config <link>=<file>, which burrow takes too
+for the target (a second mesh's WireGuard listenPort, for example).
 
 Common flags: --mesh (or WARREN_MESH; default: the only mesh here, else "default"),
               --runtime-dir and --state-dir override the base directories
@@ -344,19 +362,18 @@ func main() {
 		usage(termErr())
 		os.Exit(2)
 	}
-	cmd, args := argv[0], argv[1:]
-	if cmd == "-h" || cmd == "--help" || cmd == "help" {
+	if argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help" {
 		usage(termOut())
 		return
 	}
-	if cmd == "add-node" {
-		cmd = "burrow"
+	cmd, args, err := resolveCommand(argv)
+	if err != nil {
+		fmt.Fprintln(termErr(), "warren:", err)
+		os.Exit(2)
 	}
-	if cmd == "bundle" && len(args) > 0 && args[0] == "verify" {
-		cmd, args = "bundle verify", args[1:]
-	}
-	if (cmd == "clock" || cmd == "peers" || cmd == "rollout" || cmd == "db" || cmd == "preset" || cmd == "artifact" || cmd == "secret") && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		cmd, args = cmd+" "+args[0], args[1:]
+	if cmd == "group help" {
+		fmt.Fprint(termOut(), groupUsage(args[0]))
+		return
 	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	rt, st := defaults()
@@ -389,7 +406,7 @@ func main() {
 	via := fs.String("via", "", "bootstrap link name or absolute executable path")
 	viaConfig := fs.String("via-config", "", "burrow: config file (JSON or YAML) served to the temporary link of an absolute --via")
 	var linkConfigs, linkShared multi
-	fs.Var(&linkConfigs, "link-config", "install: <link>=<file> replaces a Link's config (this node's own values)")
+	fs.Var(&linkConfigs, "link-config", "install, burrow: <link>=<file> replaces a Link's config (this node's own values; burrow sends it to the target)")
 	fs.Var(&linkShared, "link-shared", "install: <link>=<file> replaces a Link's shared section (values every node of the mesh carries; burrow copies the sponsor's)")
 	printInstall := fs.Bool("print", false, "print supervisor boot entry")
 	dbCopy := fs.String("db", "", "database copy")
@@ -419,7 +436,9 @@ func main() {
 	presetName := fs.String("name", "", "")
 	presetVersion := fs.String("version", "", "")
 	presetPlatform := fs.String("platform", "", "")
-	out := fs.String("o", "json", "")
+	outMode := fs.String("o", modeText, "")
+	fs.StringVar(outMode, "output", modeText, "")
+	noHeaders := fs.Bool("no-headers", false, "do not print table column headers")
 	force := fs.Bool("force", false, "uninstall: do not refuse a node that is still in a mesh")
 	noBackup := fs.Bool("no-backup", false, "uninstall: do not archive the state first")
 	dryRun := fs.Bool("dry-run", false, "uninstall: print what would be done and change nothing")
@@ -443,8 +462,62 @@ func main() {
 		}
 	}
 	pos = append(pos, afterDashes...)
+	// The output flags are checked once, before anything is read or sent.
+	outGiven, headersGiven := false, false
+	fs.Visit(func(f *flag.Flag) {
+		outGiven = outGiven || f.Name == "o" || f.Name == "output"
+		headersGiven = headersGiven || (f.Name == "no-headers" && *noHeaders)
+	})
+	if mkView, ok := views[cmd]; ok {
+		view := mkView(viewArgs{pos: pos})
+		if err := view.check(cmd, *outMode); err != nil {
+			die(err)
+		}
+		if err := view.checkHeaders(cmd, *outMode, *noHeaders); err != nil {
+			die(err)
+		}
+		// get of a view is shown by that view, with its modes.
+		if cmd == "get" {
+			if r, _, err := resourceArgs(pos, verbGet); err == nil && r.isView() {
+				if err := views[r.View](viewArgs{}).check(r.View, *outMode); err != nil {
+					die(err)
+				}
+				if err := views[r.View](viewArgs{}).checkHeaders(r.View, *outMode, *noHeaders); err != nil {
+					die(err)
+				}
+			}
+		}
+		if cmd == "secret reveal" && len(pos) == 2 && (outGiven || headersGiven) {
+			die(errors.New("secret reveal with a value name writes the value raw: -o and --no-headers do not apply"))
+		}
+		if cmd == "invite" && *output != "" && (outGiven || headersGiven) {
+			die(errors.New("invite --out writes the code to a file: -o and --no-headers do not apply"))
+		}
+	} else if outGiven || headersGiven {
+		die(fmt.Errorf("-o and --no-headers are not available for %s", cmd))
+	}
+	if err := checkNoArgs(cmd, pos); err != nil {
+		fmt.Fprintln(termErr(), "warren:", err)
+		os.Exit(2)
+	}
+	// The words of describe and edit are checked before anything is looked
+	// up, the mesh included.
+	var objRes resource
+	var objName string
+	if cmd == "describe" || cmd == "edit" {
+		var err error
+		if objRes, objName, err = objectWords(cmd, pos, *node); err != nil {
+			die(err)
+		}
+	}
+	if cmd == "api-resources" {
+		if err := runAPIResources(termOut()); err != nil {
+			die(err)
+		}
+		return
+	}
 	if cmd == "version" {
-		outln(version.Version)
+		(&client{out: outputOpts{mode: *outMode, noHeaders: *noHeaders}}).render("version", viewArgs{}, versionJSON())
 		return
 	}
 	var offStore *artifact.Store
@@ -535,7 +608,7 @@ func main() {
 			die(errors.New(msg))
 		}
 	}
-	ctl := &client{sock: filepath.Join(runtimeDir, "control.sock")}
+	ctl := &client{sock: filepath.Join(runtimeDir, "control.sock"), out: outputOpts{mode: *outMode, noHeaders: *noHeaders}}
 	switch cmd {
 	case "install", "burrow":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -579,14 +652,18 @@ func main() {
 			if len(pos) != 1 {
 				die(errors.New("burrow needs one target"))
 			}
-			if len(linkConfigs) > 0 || len(linkShared) > 0 {
-				die(errors.New("burrow takes no --link-config or --link-shared: it copies this node's own Links' shared sections to the target, so every node of the mesh carries the same"))
+			if len(linkShared) > 0 {
+				die(errors.New("burrow takes no --link-shared: it copies this node's own Links' shared sections to the target, so every node of the mesh carries the same; --link-config sets the target's own values"))
+			}
+			burrowLinks, perr := parseLinkSections("--link-config", linkConfigs)
+			if perr != nil {
+				die(perr)
 			}
 			if *viaConfig != "" && !filepath.IsAbs(*via) {
 				die(errors.New("--via-config needs --via with an absolute path to a plugin executable"))
 			}
 			err = burrow(ctx, ctl, opt, pos[0], burrowFlags{Via: *via, Link: *link, Preset: *presetSource, SHA256: *sha256Pin,
-				Artifacts: *artifactDir, Node: *node, Trust: trustKeys, Unmanaged: *unmanaged, ViaConfig: *viaConfig, Restart: *restart})
+				Artifacts: *artifactDir, Node: *node, Trust: trustKeys, Unmanaged: *unmanaged, ViaConfig: *viaConfig, Restart: *restart, LinkConfigs: burrowLinks})
 		}
 		if err != nil {
 			die(err)
@@ -613,11 +690,22 @@ func main() {
 		}
 	case "logs":
 		if len(pos) > 1 {
-			die(fmt.Errorf("logs takes at most one program"))
+			die(fmt.Errorf("logs takes at most one object"))
 		}
 		q := url.Values{"tail": {strconv.Itoa(*tail)}, "since": {*since}, "instance": {*instance}}
+		// With no name the logs are everything's: any runnable kind's
+		// paths reach them, the first by name is used.
+		logsOf := firstRunnable()
 		if len(pos) == 1 {
-			q.Set("program", pos[0])
+			var name string
+			var err error
+			if logsOf, name, err = resolveRunnable(ctl, pos[0], *node, verbLogs); err != nil {
+				die(err)
+			}
+			q.Set(logsOf.Field, name)
+		}
+		if err := logsReachable(logsOf, *node); err != nil {
+			die(err)
 		}
 		if *follow {
 			q.Set("follow", "true")
@@ -627,11 +715,11 @@ func main() {
 		var res *http.Response
 		if *node != "" {
 			q.Set("node", *node)
-			res, err = ctl.open(ctx, http.MethodGet, "/v1/control/manage/logs?"+q.Encode(), nil)
+			res, err = ctl.open(ctx, http.MethodGet, logsOf.LogsRemote+"?"+q.Encode(), nil) // output:ok the log stream is copied through newSanitizedWriter, which cleans it
 		} else {
 			c := installedSupervisor(stateDir, runtimeDir)
 			defer c.Close()
-			res, err = c.Open(ctx, http.MethodGet, "logs?"+q.Encode(), nil)
+			res, err = c.Open(ctx, http.MethodGet, logsOf.LogsLocal+"?"+q.Encode(), nil)
 		}
 		if err != nil {
 			die(err)
@@ -700,11 +788,11 @@ func main() {
 		if len(pos) != 0 {
 			die(fmt.Errorf("init takes no argument: the local mesh name is --mesh, the mesh id is made by init"))
 		}
-		ctl.print("POST", "/v1/control/init", map[string]string{"node": *node})
+		ctl.show("init", viewArgs{}, "POST", "/v1/control/init", map[string]string{"node": *node})
 	case "invite":
 		var res struct{ Code string }
 		ictx, icancel := context.WithTimeout(context.Background(), 6*time.Minute)
-		err := ctl.call(ictx, "POST", "/v1/control/invites", map[string]string{"node": *node, "ttl": *ttl, "link": *link}, &res)
+		err := ctl.call(ictx, "POST", "/v1/control/invites", map[string]string{"node": *node, "ttl": *ttl, "link": *link}, &res) // output:ok the code is shown by the invite view (or written to --out) below
 		icancel()
 		if err != nil {
 			var refusal *upgrade.Error
@@ -715,11 +803,14 @@ func main() {
 			}
 			die(err)
 		}
-		if *output == "" {
-			outln(res.Code)
-		} else if err := fsutil.WriteAtomic(*output, []byte(res.Code+"\n"), 0600); err != nil {
-			die(err)
+		if *output != "" {
+			if err := fsutil.WriteAtomic(*output, []byte(res.Code+"\n"), 0600); err != nil {
+				die(err)
+			}
+			return
 		}
+		raw, _ := json.Marshal(map[string]string{"code": res.Code})
+		ctl.render("invite", viewArgs{}, raw)
 	case "join":
 		if len(pos) != 0 {
 			die(errors.New("join accepts invites through --join-file"))
@@ -732,17 +823,17 @@ func main() {
 			}
 			body["code"], body["keepRoute"] = strings.TrimSpace(string(raw)), true
 		}
-		ctl.print("POST", "/v1/control/join", body)
+		ctl.show("join", viewArgs{}, "POST", "/v1/control/join", body)
 	case "status":
 		if *node == "" {
-			ctl.print("GET", "/v1/control/status", nil)
+			ctl.show("status", viewArgs{}, "GET", "/v1/control/status", nil)
 		} else {
-			ctl.print("GET", "/v1/control/manage/status?node="+url.QueryEscape(*node), nil)
+			ctl.show("status", viewArgs{}, "GET", "/v1/control/manage/status?node="+url.QueryEscape(*node), nil)
 		}
 	case "members":
-		ctl.print("GET", "/v1/control/members", nil)
+		ctl.show("members", viewArgs{}, "GET", "/v1/control/members", nil)
 	case "peers":
-		ctl.print("GET", "/v1/control/peers", nil)
+		ctl.show("peers", viewArgs{}, "GET", "/v1/control/peers", nil)
 	case "peers label":
 		if len(pos) < 1 {
 			die(fmt.Errorf("peers label needs the member (name or key) and its labels"))
@@ -755,21 +846,21 @@ func main() {
 			}
 			labels[k] = v
 		}
-		ctl.print("PUT", "/v1/control/peers/"+url.PathEscape(pos[0])+"/labels", map[string]any{"labels": labels})
+		ctl.show("peers label", viewArgs{pos: pos}, "PUT", "/v1/control/peers/"+url.PathEscape(pos[0])+"/labels", map[string]any{"labels": labels})
 	case "leave":
-		ctl.print("POST", "/v1/control/leave", nil)
+		ctl.show("leave", viewArgs{}, "POST", "/v1/control/leave", nil)
 	case "clock reset":
-		ctl.print("POST", "/v1/control/clock/reset", nil)
+		ctl.show("clock reset", viewArgs{}, "POST", "/v1/control/clock/reset", nil)
 	case "rollout skip":
 		if len(pos) != 2 {
 			die(fmt.Errorf("rollout skip needs the Rollout and the node to skip"))
 		}
-		ctl.print("POST", "/v1/control/rollout/skip", map[string]any{"rollout": pos[0], "node": pos[1]})
+		ctl.show("rollout skip", viewArgs{pos: pos}, "POST", "/v1/control/rollout/skip", map[string]any{"rollout": pos[0], "node": pos[1]})
 	case "endorse":
 		if len(pos) < 2 || len(pos) > 3 || (len(pos) == 3 && pos[2] != "revoke") {
 			die(fmt.Errorf("endorse needs a node and a claim, optionally followed by revoke"))
 		}
-		ctl.print("POST", "/v1/control/endorse", map[string]any{"subject": pos[0], "claim": pos[1], "revoke": len(pos) == 3})
+		ctl.show("endorse", viewArgs{pos: pos}, "POST", "/v1/control/endorse", map[string]any{"subject": pos[0], "claim": pos[1], "revoke": len(pos) == 3})
 	case "apply":
 		if err := checkTargetNode(cmd, *node); err != nil {
 			die(err)
@@ -782,7 +873,7 @@ func main() {
 			die(err)
 		}
 		warnSelectors(objs)
-		ctl.change("/v1/control/apply", map[string]any{"node": *node, "objects": objs})
+		ctl.change("apply", "/v1/control/apply", map[string]any{"node": *node, "objects": objs})
 	case "add":
 		if len(pos) != 1 {
 			die(fmt.Errorf("add needs the binary"))
@@ -801,42 +892,40 @@ func main() {
 			die(err)
 		}
 	case "get":
-		q := url.Values{}
-		if len(pos) > 0 {
-			q.Set("kind", pos[0])
+		// programs, program, prog, Program and program/name all name the kind.
+		res, name, err := resourceArgs(pos, verbGet)
+		if err != nil {
+			die(err)
 		}
-		if len(pos) > 1 {
-			q.Set("name", pos[1])
+		if res.isView() {
+			if *node != "" {
+				die(fmt.Errorf("%s is what this node sees: --node does not apply", res.Name))
+			}
+			if name != "" {
+				die(fmt.Errorf("get %s takes no name: describe %s <name> shows one", res.Singular, res.Singular))
+			}
+			ctl.show(res.View, viewArgs{}, "GET", res.Endpoint, nil)
+			return
+		}
+		q := url.Values{}
+		if res.Name != "" {
+			q.Set("kind", res.Name)
+		}
+		if name != "" {
+			q.Set("name", name)
 		}
 		if *node != "" {
 			q.Set("node", *node)
 		}
-		var res struct {
-			Objects []struct {
-				Object json.RawMessage `json:"object"`
-			} `json:"objects"`
+		ctl.show("get", viewArgs{pos: pos, nodes: ctl.memberNames}, "GET", "/v1/control/objects?"+q.Encode(), nil)
+	case "describe", "edit":
+		if cmd == "describe" {
+			err = runDescribe(ctl, termOut(), objRes.Name, objName, *node)
+		} else {
+			err = runEdit(ctl, termOut(), objRes.Name, objName, *node)
 		}
-		if *out != "yaml" && *out != "manifest" {
-			ctl.print("GET", "/v1/control/objects?"+q.Encode(), nil)
-			return
-		}
-		ctl.do("GET", "/v1/control/objects?"+q.Encode(), nil, &res)
-		for _, o := range res.Objects {
-			raw := o.Object
-			if *out == "manifest" {
-				m, err := manifestOf(raw)
-				if err != nil {
-					die(err)
-				}
-				if raw, err = json.Marshal(m); err != nil {
-					die(err)
-				}
-			}
-			y, err := toYAML(raw)
-			if err != nil {
-				die(err)
-			}
-			outf("---\n%s", y)
+		if err != nil {
+			die(err)
 		}
 	case "delete":
 		req := map[string]any{"node": *node}
@@ -853,17 +942,21 @@ func main() {
 				refs = append(refs, map[string]string{"kind": o.Kind, "name": o.Metadata.Name})
 			}
 			req["objects"] = refs
-		case len(pos) == 2:
-			req["objects"] = []map[string]string{{"kind": canonicalKind(pos[0]), "name": pos[1]}}
+		case len(pos) > 0:
+			refs, err := deleteRefs(pos)
+			if err != nil {
+				die(err)
+			}
+			req["objects"] = refs
 		default:
-			die(fmt.Errorf("delete needs <kind> <name>, -f <file> or --by <key>"))
+			die(fmt.Errorf("delete needs <kind> <name>, <kind>/<name>..., -f <file> or --by <key>"))
 		}
 		if *orphan {
 			req["orphan"] = true
 		}
-		ctl.change("/v1/control/delete", req)
+		ctl.change("delete", "/v1/control/delete", req)
 	case "gc":
-		ctl.print("POST", "/v1/control/gc", nil)
+		ctl.show("gc", viewArgs{}, "POST", "/v1/control/gc", nil)
 	case "secret create":
 		if len(pos) != 1 {
 			die(fmt.Errorf("secret create needs the Secret's name"))
@@ -882,7 +975,7 @@ func main() {
 			}
 			req["data"] = data
 		}
-		ctl.change("/v1/control/secrets", req)
+		ctl.change("secret create", "/v1/control/secrets", req)
 	case "secret reveal":
 		if len(pos) < 1 || len(pos) > 2 {
 			die(fmt.Errorf("secret reveal needs the Secret's name and optionally one value name"))
@@ -891,7 +984,7 @@ func main() {
 			Name, From, Epoch string
 			Data              map[string][]byte
 		}
-		ctl.do("POST", "/v1/control/secrets/reveal", map[string]string{"name": pos[0], "from": *secretFrom}, &res)
+		ctl.do("POST", "/v1/control/secrets/reveal", map[string]string{"name": pos[0], "from": *secretFrom}, &res) // output:ok a value name is written raw by rawOut, by design and guarded (docs/secrets.md); the rest is shown by the reveal view
 		if len(pos) == 2 {
 			v, ok := res.Data[pos[1]]
 			if !ok {
@@ -904,42 +997,26 @@ func main() {
 			}
 			return
 		}
-		out := map[string]any{"name": res.Name, "from": res.From, "epoch": res.Epoch}
-		text, binary := map[string]string{}, map[string][]byte{}
-		for k, v := range res.Data {
-			if utf8.Valid(v) {
-				text[k] = string(v)
-			} else {
-				binary[k] = v
-			}
-		}
-		out["data"] = text
-		if len(binary) > 0 {
-			out["binary"] = binary
-		}
-		// The values were written by another member: escape what a
-		// terminal would act on, keeping the JSON the same value.
-		b, _ := json.MarshalIndent(out, "", "  ") // termsafe:ok escaped on the next line
-		outln(termsafe.EscapeJSON(string(b)))
+		ctl.render("secret reveal", viewArgs{}, revealJSON(res.Name, res.From, res.Epoch, res.Data))
 	case "stop", "start":
-		if len(pos) != 1 {
-			die(fmt.Errorf("%s needs the program", cmd))
+		if len(pos) == 0 {
+			die(fmt.Errorf("%s needs what to %s", cmd, cmd))
 		}
-		ctl.change("/v1/control/enabled", map[string]any{"node": *node, "program": pos[0], "enabled": cmd == "start"})
+		if len(pos) > 1 {
+			die(fmt.Errorf("%s takes one name", cmd))
+		}
+		r, name, err := resolveRunnable(ctl, pos[0], *node, verb(cmd))
+		if err != nil {
+			die(err)
+		}
+		if r.Enable == "" {
+			die(fmt.Errorf("%s does not apply to that", cmd))
+		}
+		ctl.change(cmd, r.Enable, map[string]any{"node": *node, r.Field: name, "enabled": cmd == "start"})
 	default:
 		usage(termErr())
 		os.Exit(2)
 	}
-}
-
-// canonicalKind lets an operator type a kind in any case.
-func canonicalKind(s string) string {
-	for _, k := range object.Kinds() {
-		if strings.EqualFold(k, s) {
-			return k
-		}
-	}
-	return s
 }
 
 func die(err error) {
@@ -953,14 +1030,11 @@ func die(err error) {
 // that looks like Warren's own.
 func fatalText(err error) string { return termsafe.Line("warren: " + err.Error()) }
 
-// renderJSON indents v for the terminal. JSON escapes the C0 controls but
-// not C1 or bidi characters, and the values may come from a remote host.
-func renderJSON(v any) string {
-	b, _ := json.MarshalIndent(v, "", "  ") // termsafe:ok cleaned on the next line
-	return termsafe.Clean(string(b))
+type client struct {
+	sock string
+	out  outputOpts
+	w    io.Writer // standard output, cleaned, when nil
 }
-
-type client struct{ sock string }
 
 func (c *client) open(ctx context.Context, method, path string, body any) (*http.Response, error) {
 	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -995,7 +1069,7 @@ func (c *client) open(ctx context.Context, method, path string, body any) (*http
 }
 
 func (c *client) call(ctx context.Context, method, path string, body, out any) error {
-	res, err := c.open(ctx, method, path, body)
+	res, err := c.open(ctx, method, path, body) // output:ok the transport of the layer: call and logs read through it
 	if err != nil {
 		return err
 	}
@@ -1010,7 +1084,7 @@ func (c *client) call(ctx context.Context, method, path string, body, out any) e
 func (c *client) do(method, path string, body, out any) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
-	if err := c.call(ctx, method, path, body, out); err != nil {
+	if err := c.call(ctx, method, path, body, out); err != nil { // output:ok the transport of the layer: show and the commands that read for their own logic call it
 		die(explain(err))
 	}
 }
@@ -1026,34 +1100,6 @@ func explain(err error) error {
 		return fmt.Errorf("is warren running? %w", err)
 	}
 	return err
-}
-
-func (c *client) print(method, path string, body any) {
-	var v any
-	c.do(method, path, body, &v)
-	if v == nil {
-		return
-	}
-	outln(renderJSON(v))
-}
-
-// change sends a change and prints what each object came to. A change that
-// stopped part way prints what committed and exits 1.
-func (c *client) change(path string, body any) {
-	var res struct {
-		Changes []struct {
-			Kind, Name, Outcome, Reason string
-			Generation                  uint64
-		}
-		Stopped string
-	}
-	c.do("POST", path, body, &res)
-	for _, ch := range res.Changes {
-		outln(changeLine(ch.Kind, ch.Name, ch.Outcome, ch.Reason, ch.Generation))
-	}
-	if res.Stopped != "" {
-		die(fmt.Errorf("stopped: %s", res.Stopped))
-	}
 }
 
 // checkControlDir refuses to talk to a control socket whose directory, or
