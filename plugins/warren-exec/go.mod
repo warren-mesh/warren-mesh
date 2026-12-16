@@ -4,7 +4,7 @@ go 1.26.3
 
 require (
 	github.com/warren-mesh/warren-mesh/sdk/go v0.1.3
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 )
 
 require go.yaml.in/yaml/v3 v3.0.6 // indirect

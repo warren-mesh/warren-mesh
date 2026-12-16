@@ -7,6 +7,6 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6
 )
 
-require golang.org/x/sys v0.50.0 // indirect
+require golang.org/x/sys v0.51.0 // indirect
 
 replace github.com/warren-mesh/warren-mesh/sdk/go => ../../sdk/go
