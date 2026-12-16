@@ -68,6 +68,7 @@ type Node struct {
 	peer     *peer.Node
 	invites  *invite.Book
 	pinned   map[routeKey]string
+	kick     chan struct{}        // a link reported routes (every non-nil report while it is up): look at the routes now, not at the next tick
 	reported map[routeKey]bool    // routes the links reported, under mu
 	learnMu  sync.Mutex           // one learnRoute at a time
 	learned  []learnedRoute       // routes back to the nodes this one sponsored, under mu
@@ -175,7 +176,7 @@ func Open(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{cfg: cfg, log: cfg.Log, key: k, db: db, links: map[string]*link{}, routes: map[routeKey]*routeState{}, pinned: map[routeKey]string{}, reported: map[routeKey]bool{}, asked: map[string]time.Time{}, joins: make(chan struct{}, 4)}
+	n := &Node{cfg: cfg, log: cfg.Log, key: k, db: db, links: map[string]*link{}, routes: map[routeKey]*routeState{}, pinned: map[routeKey]string{}, reported: map[routeKey]bool{}, asked: map[string]time.Time{}, joins: make(chan struct{}, 4), kick: make(chan struct{}, 1)}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	fail := func(err error) (*Node, error) {
 		_ = db.Close()
@@ -280,6 +281,12 @@ func (n *Node) SetStreamHandler(h peer.StreamHandler) { n.peer.SetStreamHandler(
 // MatchServicePeer evaluates the service selectors in this node's view.
 func (n *Node) MatchServicePeer(key string, p selector.Peer, pin string, rules selector.PeerRules, inbound bool) (bool, string) {
 	return n.engine.MatchServicePeer(key, p, pin, rules, inbound)
+}
+
+// CheckServicePeer is MatchServicePeer that also says whether a refusal waits
+// only on claims or endorsements that may still arrive.
+func (n *Node) CheckServicePeer(key string, p selector.Peer, pin string, rules selector.PeerRules, inbound bool) (bool, string, bool) {
+	return n.engine.CheckServicePeer(key, p, pin, rules, inbound)
 }
 
 // ServiceFactsChanged signals a possible change in membership or selector facts.
@@ -486,6 +493,10 @@ func (n *Node) setRoutes(id string, rs []linkapi.Route) {
 		n.reported[routeKey{id, r.Address}] = true
 	}
 	if rs != nil {
+		select {
+		case n.kick <- struct{}{}:
+		default:
+		}
 		// The link is up (nil says it went down): its routes that were
 		// found with it down are not known to be anything yet, until
 		// their next look.
@@ -561,6 +572,7 @@ func (n *Node) run(ctx context.Context) {
 		n.dialRound(ctx)
 		select {
 		case <-t.C:
+		case <-n.kick:
 		case <-ctx.Done():
 			return
 		}
@@ -631,13 +643,15 @@ func (n *Node) dialPeer(ctx context.Context, k routeKey) {
 	if !linkUp(l) {
 		// The link's program is stopped or has not come up: the route
 		// carries nothing and is not dialled. It stays (a pinned or learned
-		// route outlives its link's program) and is looked at again in a
-		// second, or when its backoff ends if that is later, so a link that
-		// goes down and up does not cut a long backoff short.
+		// route outlives its link's program) and is looked at again at the
+		// next round, or when its backoff ends if that is later, so a link
+		// that goes down and up does not cut a long backoff short. A restart
+		// brings the link back within a fraction of a second, and the first
+		// dial after it should not wait a second more.
 		n.mu.Lock()
 		if st := n.routes[k]; st != nil {
 			st.inflight, st.status = false, "link down"
-			st.next = later(st.next, n.cfg.Now().Add(time.Second))
+			st.next = later(st.next, n.cfg.Now())
 		}
 		n.mu.Unlock()
 		return
@@ -871,7 +885,7 @@ func (n *Node) OpenStream(ctx context.Context, key string, hdr http.Header) (*ow
 			continue
 		}
 		tried++
-		c, err := n.peer.OpenStream(ctx, l.srv, k.address, key, hdr)
+		c, err := n.peer.OpenStream(peer.WithVia(ctx, k.link), l.srv, k.address, key, hdr)
 		var re *peer.RouteError
 		dialFailed := errors.As(err, &re)
 		if err == nil || dialFailed {

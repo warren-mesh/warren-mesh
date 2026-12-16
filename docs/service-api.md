@@ -215,6 +215,40 @@ side (a half close); the target sees end-of-file and can still answer. The
 stream is over when both directions have ended. Read the `101` with a proper
 HTTP response parser on the raw connection, so that bytes after it are not lost.
 
+### How long a stream lives
+
+Warren never cuts a stream for being idle: no timer on its path (your socket,
+Warren, the link channel, the target's socket) counts quiet time, so a stream
+that carries nothing for hours stays open.
+
+A stream ends when either side closes it, when the member loses its
+membership or the grant that allowed the stream ends, or when Warren decides
+the link to the other node is dead. Warren probes each peer session after
+2 seconds of silence and declares the peer dead if the probe is not answered
+within 4 more, so a node that was killed or cut off the network is noticed in
+about 6 seconds. A node that closes its session on purpose is not dead: its
+streams stay. When the peer is declared dead, every stream to or from that
+node over the same link is reset: the socket you hold is shut down, so a read
+sees end of file and a write fails with a broken pipe, the same as when the far
+side closes it. Treat an end you did not ask for as a lost stream and open it
+again. (If the far Warren was killed, its kernel may close the channel first,
+with the same effect.) A stream to a node that had no session up when the
+stream opened gets the signal if a session comes up later and is lost.
+
+That is all Warren promises. It adds no keepalive of its own inside a stream,
+and a service that wants to know sooner than the link does, or that the other
+service (not just its node) is alive, should ping over the stream itself, for
+example HTTP/2 PING with `ReadIdleTimeout` and `PingTimeout` on
+`http2.Transport`.
+
+Each open of a stream takes a channel of its own to the other node: a new
+link connection and a new mutual TLS handshake, then one request and answer,
+then the dial of the target's socket. That is a few round trips (about three
+on a TCP link; see the measurements in
+[architecture.md](architecture.md#stream-liveness-and-cost)), so a stream
+that is wanted all the time is better opened once and kept than opened per
+request. A stream does not share the peer session's connection.
+
 On failure, you get an error status and the usual JSON body instead of `101`
 (see [Errors](#errors)). Warren waits up to 30 seconds for the stream to open.
 
@@ -384,6 +418,7 @@ A StoreAccess role can manage Child objects. [Store API](store-api.md#manage-chi
 | 400 | `bad-request` | a bad address, selector or body; a missing `Upgrade` header |
 | 400 | `unsupported` | the target does not speak the protocol |
 | 403 | `refused` | the target's `allow` list refuses this caller, or the remote node accepts no inbound opens (`listen: false`) |
+| 403 | `unendorsed` | some rule in the target's `allow` list fails this caller only on a claim that can still arrive (`serviceName`, `verified` on a ServiceName-pinned service, `node.endorsed` for a `label:` or `ServiceName:` claim), or when the caller's own `reach` fails only on such a claim of the target. The same open can succeed once the endorsement reaches the node that checks the rule (the target's node for `allow`, the caller's own node for `reach`); `Redial` retries it slowly. A revoked claim answers `unendorsed` too, so `Redial` keeps retrying after a revocation. A mistyped `serviceName` uid, or a `by:` key that never endorses, also retries forever (backoff up to 30 s). A member caller can learn from it that some claim-gated rule matches its non-claim parts (not which claim) |
 | 403 | `not-member` | the remote node does not know this node's key as a member |
 | 404 | `no-target` | no such member, or no such service on that node |
 | 404 | `unknown` | no such endpoint on `service.sock` |
@@ -414,11 +449,11 @@ c, err := client.New("")   // "" means $WARREN_PROGRAM_DIR
 | Call | What it does |
 |---|---|
 | `c.Self(ctx) (Self, error)` | `GET /v1/service/self`. |
-| `c.Present(ctx, protocols)` | Keeps the presence open until `ctx` ends, and opens it again if Warren restarts (retry every second). `protocols` may be nil. |
+| `c.Present(ctx, protocols)` | Keeps the presence open until `ctx` ends, and opens it again if Warren restarts (retry after 100 ms, growing to a second). `protocols` may be nil. |
 | `c.Find(ctx, Query{Selector, Name, Node, Protocol})` | One query. Returns `[]Service` and the version. |
 | `c.Watch(ctx, query, func([]Service))` | Calls the function with the matches now and after every change, until `ctx` ends. |
 | `c.Dial(ctx, "chat@server", "chat/1")` | Opens a stream. Returns a `net.Conn` that supports `CloseWrite`. An empty protocol means the target's first. |
-| `c.Redial(ctx, address, protocol, func(net.Conn) error)` | Keeps one stream open: dials again with backoff whenever it ends (a Warren restart cuts every stream). |
+| `c.Redial(ctx, address, protocol, func(net.Conn) error)` | Keeps one stream open: dials again whenever it ends. The first dial after a stream that held for 10 s is at once, then every 100 ms for 20 tries, then with a backoff up to 30 s. A Redial that has not yet held a stream starts with the backoff, from 200 ms. A `403 unendorsed` is retried too, with a floor of 5 s between tries; any other 403 ends it. A Warren restart cuts every stream and takes a second or less; see [updates.md](updates.md#what-a-restart-costs-a-stream). |
 | `c.Listen(ctx, func(*Stream))` | Serves `in.sock`: answers `101` for every stream and calls the function in its own goroutine. `Stream` is a `net.Conn` with `From`, `To`, `Protocol`, `Labels`, `CallerKey`, `Verified` and `ID`. |
 | `c.ListenFunc(ctx, accept, handle)` | `Listen` where `accept(from, protocol)` may refuse a stream with a status of 400 or above (code `refused`) before it is handed over. |
 | `client.CloseWrite(conn)` | Half close, for a stream or any connection that supports it. A connection with no `CloseWrite`, or one whose `CloseWrite` reports `errors.ErrUnsupported`, is closed instead. Any other error is returned and the connection stays open. |
